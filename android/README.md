@@ -2,6 +2,8 @@
 
 Kotlin, Jetpack Compose. Пока здесь только каркас: главный экран с карточкой ноутбука, кнопкой «Подключиться» и настройками.
 
+В отладочной сборке есть экран прототипа П2 (`app/src/debug`): видео с ноутбука по WebRTC (`stream-webrtc-android`) и замер отклика. Запуск описан в [prototypes/p2_webrtc/README.md](../prototypes/p2_webrtc/README.md).
+
 ## Сборка и установка
 
 Нужны JDK 17 и Android SDK. Путь к SDK задаётся в `local.properties` (`sdk.dir=...`) или в переменной `ANDROID_HOME`.

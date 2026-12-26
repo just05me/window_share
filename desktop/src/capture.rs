@@ -22,7 +22,7 @@ const ENCODER: &str = "vah264enc rate-control=cbr bitrate=12000 cpb-size=2000 ke
 /// они закладывают 3 кадра запаса (66 мс) и отдают кадр, только когда придут
 /// следующие. `pipewiresrc` в этот момент ещё не запущен и отвечает `live=false`,
 /// хотя на деле он живой. Поэтому в ответе отмечаем источник живым.
-fn mark_upstream_live(pad: &gst::Pad) {
+pub fn mark_upstream_live(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::QUERY_UPSTREAM | gst::PadProbeType::PULL, |_pad, info| {
         if let Some(gst::PadProbeData::Query(query)) = info.data.as_mut()
             && let gst::QueryViewMut::Latency(latency) = query.view_mut()
@@ -54,19 +54,44 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)]
 }
 
+fn spawn_probe_window() -> Result<(std::process::Child, std::process::ChildStdin)> {
+    let mut child = std::process::Command::new("python3")
+        .arg(crate::p2::PROBE_WINDOW)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let stdin = child.stdin.take().context("нет stdin у окна замера")?;
+    Ok((child, stdin))
+}
+
 /// Записывает основной монитор `seconds` секунд и печатает задержку сжатия.
 pub fn run_test(seconds: f64) -> Result<()> {
     gst::init()?;
+    // WS_FLIP=early: окно замера открывается до начала захвата, как в П2.
+    let mut early_window = if std::env::var("WS_FLIP").as_deref() == Ok("early") {
+        let pair = spawn_probe_window()?;
+        std::thread::sleep(Duration::from_millis(1500));
+        Some(pair)
+    } else {
+        None
+    };
     let conn = Connection::session().context("нет соединения с D-Bus")?;
     let connector = mutter::primary_connector(&conn)?;
     let t_create = Instant::now();
-    let cast = ScreenCast::record_monitor(&conn, &connector, CursorMode::Metadata)?;
+    // WS_CURSOR=embedded рисует курсор в самой картинке (для сравнения в замерах).
+    let cursor = match std::env::var("WS_CURSOR").as_deref() {
+        Ok("embedded") => CursorMode::Embedded,
+        _ => CursorMode::Metadata,
+    };
+    let cast = ScreenCast::record_monitor(&conn, &connector, cursor)?;
     let node = cast.start()?;
 
+    // Для замеров: WS_ENCODER заменяет кодировщик, WS_TAIL - всё, что идёт после него.
+    let encoder = std::env::var("WS_ENCODER").unwrap_or_else(|_| ENCODER.to_string());
+    let tail = std::env::var("WS_TAIL").unwrap_or_else(|_| "h264parse ! fakesink sync=false".to_string());
     let desc = format!(
         "pipewiresrc path={node} do-timestamp=true ! video/x-raw(memory:DMABuf) ! \
-         vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! {ENCODER} name=enc ! \
-         h264parse ! fakesink sync=false"
+         vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! {encoder} name=enc ! {tail}"
     );
     let pipeline = gst::parse::launch(&desc)?
         .downcast::<gst::Pipeline>()
@@ -100,6 +125,52 @@ pub fn run_test(seconds: f64) -> Result<()> {
         gst::PadProbeReturn::Ok
     });
 
+    // WS_FLIP=1: окно замера меняет цвет каждые 700 мс, а здесь ищем сжатый кадр
+    // со сменой цвета по резкому росту размера (нужен WS_ENCODER с rate-control=vbr).
+    let flip_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let mut window = None;
+    if std::env::var_os("WS_FLIP").is_some() {
+        let (child, mut stdin) = match early_window.take() {
+            Some(pair) => pair,
+            None => spawn_probe_window()?,
+        };
+        window = Some(child);
+        let f = flip_at.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(Duration::from_millis(1500));
+            loop {
+                std::thread::sleep(Duration::from_millis(700));
+                *f.lock().unwrap() = Some(Instant::now());
+                if writeln!(stdin, "flip").and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        let sizes = Arc::new(Mutex::new(VecDeque::<usize>::new()));
+        let f = flip_at.clone();
+        enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(size) = info.buffer().map(|b| b.size()) else { return gst::PadProbeReturn::Ok };
+            let mut recent = sizes.lock().unwrap();
+            let mut sorted: Vec<usize> = recent.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(size);
+            let mut flip = f.lock().unwrap();
+            if let Some(t) = *flip
+                && recent.len() >= 10
+                && size > median * 3 + 2000
+            {
+                println!("Смена цвета сжата через {:.0} мс", t.elapsed().as_secs_f64() * 1000.0);
+                *flip = None;
+            }
+            recent.push_back(size);
+            if recent.len() > 30 {
+                recent.pop_front();
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
     pipeline.set_state(gst::State::Playing)?;
     let cpu0 = cpu_seconds();
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
@@ -121,6 +192,10 @@ pub fn run_test(seconds: f64) -> Result<()> {
     let (_, declared, _) = latency.result();
     pipeline.set_state(gst::State::Null)?;
     cast.stop()?;
+    if let Some(mut child) = window {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     if let Some(err) = error {
         bail!("ошибка конвейера: {err}");
     }

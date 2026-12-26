@@ -1,6 +1,10 @@
 # window_share: приложение на ноутбуке
 
-Rust, GStreamer, zbus. Пока здесь только проверка захвата экрана (П1): Mutter → PipeWire → кадр в видеопамяти (DMA-BUF) → `vapostproc` → `vah264enc`.
+Rust, GStreamer, zbus. Пока здесь только прототипы:
+- `capture-test` - проверка захвата экрана (П1): Mutter → PipeWire → кадр в видеопамяти (DMA-BUF) → `vapostproc` → `vah264enc`;
+- `p2-serve` - видео на телефон по WebRTC (П2), см. [prototypes/p2_webrtc/README.md](../prototypes/p2_webrtc/README.md).
+
+Переменные окружения `capture-test` для замеров: `WS_CURSOR=embedded` (курсор в картинке), `WS_ENCODER` (другой кодировщик), `WS_TAIL` (другой конец конвейера), `WS_FLIP=1` или `WS_FLIP=early` (окно замера меняет цвет, печатается время до сжатого кадра; нужен `WS_ENCODER` с `rate-control=vbr`).
 
 ## Сборка и запуск
 

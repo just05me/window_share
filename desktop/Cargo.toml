@@ -6,5 +6,8 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 gstreamer = "0.25.4"
+gstreamer-sdp = "0.25"
+gstreamer-webrtc = { version = "0.25", features = ["v1_24"] }
 libc = "0.2.192"
+serde_json = "1.0.157"
 zbus = "5"
