@@ -33,6 +33,21 @@ type Monitor = (MonitorId, Vec<Mode>, HashMap<String, OwnedValue>);
 type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<MonitorId>, HashMap<String, OwnedValue>);
 type DisplayState = (u32, Vec<Monitor>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>);
 
+/// Основной монитор: разъём (например, `eDP-1`) и размер текущего режима в пикселях.
+pub fn primary_monitor(conn: &Connection) -> Result<(String, i32, i32)> {
+    let connector = primary_connector(conn)?;
+    let dc = Proxy::new(conn, DC_NAME, DC_PATH, DC_NAME)?;
+    let (_serial, monitors, _logical, _props): DisplayState = dc.call("GetCurrentState", &())?;
+    let size = monitors
+        .iter()
+        .filter(|m| m.0.0 == connector)
+        .flat_map(|m| m.1.iter())
+        .find(|mode| mode.6.get("is-current").and_then(|v| bool::try_from(v).ok()).unwrap_or(false))
+        .map(|mode| (mode.1, mode.2))
+        .unwrap_or((1920, 1080));
+    Ok((connector, size.0, size.1))
+}
+
 /// Разъём основного монитора, например `eDP-1`.
 pub fn primary_connector(conn: &Connection) -> Result<String> {
     let dc = Proxy::new(conn, DC_NAME, DC_PATH, DC_NAME)?;
@@ -84,6 +99,79 @@ impl<'a> ScreenCast<'a> {
     pub fn stop(&self) -> Result<()> {
         let sess = Proxy::new(self.conn, SC_NAME, self.session.as_str(), SC_SESSION)?;
         sess.call_method("Stop", &())?;
+        Ok(())
+    }
+}
+
+const RD_NAME: &str = "org.gnome.Mutter.RemoteDesktop";
+const RD_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
+const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
+
+/// Кнопки мыши (коды Linux input).
+pub const BTN_LEFT: i32 = 0x110;
+pub const BTN_RIGHT: i32 = 0x111;
+pub const BTN_MIDDLE: i32 = 0x112;
+
+/// Сеанс удалённого рабочего стола: захват монитора и ввод в одном сеансе.
+/// Окна-разрешения нет, как и у `ScreenCast`.
+pub struct RemoteDesktop<'a> {
+    rd: Proxy<'a>,
+    stream: OwnedObjectPath,
+}
+
+impl<'a> RemoteDesktop<'a> {
+    pub fn record_monitor(conn: &'a Connection, connector: &str, cursor: CursorMode) -> Result<Self> {
+        let manager = Proxy::new(conn, RD_NAME, RD_PATH, RD_NAME)?;
+        let rd_session: OwnedObjectPath = manager.call("CreateSession", &())?;
+        let rd = Proxy::new(conn, RD_NAME, rd_session, RD_SESSION)?;
+        let session_id: String = rd.get_property("SessionId")?;
+        let sc = Proxy::new(conn, SC_NAME, SC_PATH, SC_NAME)?;
+        let mut props: HashMap<&str, Value> = HashMap::new();
+        props.insert("remote-desktop-session-id", Value::from(session_id.as_str()));
+        let sc_session: OwnedObjectPath = sc.call("CreateSession", &(props,))?;
+        let mut record: HashMap<&str, Value> = HashMap::new();
+        record.insert("cursor-mode", Value::from(cursor as u32));
+        let stream: OwnedObjectPath = {
+            let sess = Proxy::new(conn, SC_NAME, sc_session.as_str(), SC_SESSION)?;
+            sess.call("RecordMonitor", &(connector, record))?
+        };
+        let _ = conn;
+        Ok(Self { rd, stream })
+    }
+
+    /// Запускает захват и ввод, возвращает номер узла PipeWire.
+    pub fn start(&self) -> Result<u32> {
+        let stream = Proxy::new(self.rd.connection(), SC_NAME, self.stream.as_str(), SC_STREAM)?;
+        let mut added = stream.receive_signal("PipeWireStreamAdded")?;
+        self.rd.call_method("Start", &())?;
+        let msg = added.next().context("Mutter не прислал поток PipeWire")?;
+        Ok(msg.body().deserialize()?)
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        self.rd.call_method("Stop", &())?;
+        Ok(())
+    }
+
+    /// Указатель в точку (x, y) в пикселях монитора. Без ожидания ответа: движений много.
+    pub fn pointer_to(&self, x: f64, y: f64) -> Result<()> {
+        self.rd.call_noreply("NotifyPointerMotionAbsolute", &(self.stream.as_str(), x, y))?;
+        Ok(())
+    }
+
+    pub fn button(&self, button: i32, pressed: bool) -> Result<()> {
+        self.rd.call_method("NotifyPointerButton", &(button, pressed))?;
+        Ok(())
+    }
+
+    /// Прокрутка колёсиком: ось 0 - вертикаль, 1 - горизонталь.
+    pub fn scroll(&self, axis: u32, steps: i32) -> Result<()> {
+        self.rd.call_method("NotifyPointerAxisDiscrete", &(axis, steps))?;
+        Ok(())
+    }
+
+    pub fn keysym(&self, keysym: u32, pressed: bool) -> Result<()> {
+        self.rd.call_method("NotifyKeyboardKeysym", &(keysym, pressed))?;
         Ok(())
     }
 }
