@@ -18,7 +18,7 @@ adb shell am start -n io.github.just05me.windowshare/.p2.P2Activity --es token �
 adb logcat -s WS-P2
 ```
 
-`p2-serve` печатает ключ. Переменные окружения для замеров: `WS_RC` (cbr, vbr, vcm), `WS_SENDQ=1` (очередь перед `webrtcbin`), `WS_PWTS=1` (метки времени от Mutter), `WS_PROBE_WINDOWED=1` (окно замера развёрнуто, а не на весь экран), `WS_TOKEN` (свой ключ).
+`p2-serve` печатает ключ. Переменные окружения для замеров: `WS_RC` (cbr, vbr, vcm), `WS_SENDQ=1` (очередь перед `webrtcbin`), `WS_PWTS=1` (метки времени от Mutter), `WS_PROBE_WINDOWED=1` (окно замера развёрнуто, а не на весь экран), `WS_TOKEN` (свой ключ), `WS_DROP_UPSTREAM=1` (не пускать к pipewiresrc переговоры о формате; счётчик событий печатается всегда).
 
 ## Результат
 

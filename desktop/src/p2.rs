@@ -160,6 +160,7 @@ fn stream_session(out: &Out, reader: &mut BufReader<TcpStream>, window_in: &Wind
     // запросы ключевого кадра от телефона.
     #[derive(Default)]
     struct EncStats {
+        upstream_events: std::collections::BTreeMap<String, u64>,
         frames_src: u64,
         src_queued: std::collections::VecDeque<Instant>,
         convert_ms: Vec<f64>,
@@ -180,6 +181,24 @@ fn stream_session(out: &Out, reader: &mut BufReader<TcpStream>, window_in: &Wind
             let mut st = s.lock().unwrap();
             st.frames_src += 1;
             st.src_queued.push_back(Instant::now());
+            gst::PadProbeReturn::Ok
+        });
+    // Служебные события, идущие против потока к pipewiresrc. WS_DROP_UPSTREAM=1 отбрасывает
+    // переговоры о формате (reconfigure), чтобы проверить, не они ли тормозят захват.
+    let drop_reconfigure = std::env::var_os("WS_DROP_UPSTREAM").is_some();
+    let s = stats.clone();
+    pipeline
+        .by_name("pwsrc")
+        .and_then(|e| e.static_pad("src"))
+        .context("нет выхода pipewiresrc")?
+        .add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                let name = ev.type_().name().to_string();
+                *s.lock().unwrap().upstream_events.entry(name).or_default() += 1;
+                if drop_reconfigure && ev.type_() == gst::EventType::Reconfigure {
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
             gst::PadProbeReturn::Ok
         });
     let s = stats.clone();
@@ -270,6 +289,10 @@ fn stream_session(out: &Out, reader: &mut BufReader<TcpStream>, window_in: &Wind
                 st.key_requests
             );
             st.frames_src = 0;
+            if !st.upstream_events.is_empty() {
+                println!("Ноутбук: события к pipewiresrc за 5 с: {:?}", st.upstream_events);
+                st.upstream_events.clear();
+            }
             st.frames_in = 0;
             st.frames_out = 0;
             st.key_requests = 0;
