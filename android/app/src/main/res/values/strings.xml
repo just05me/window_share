@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Window Share</string>
+    <string name="laptop">Ноутбук</string>
+    <string name="online">в сети</string>
+    <string name="offline">не в сети</string>
+    <string name="connect">Подключиться</string>
+    <string name="settings">Настройки</string>
+    <string name="not_paired">Телефон ещё не привязан. Откройте приложение на ноутбуке и отсканируйте QR-код.</string>
+</resources>
