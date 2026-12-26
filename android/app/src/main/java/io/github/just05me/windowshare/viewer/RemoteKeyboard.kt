@@ -3,12 +3,17 @@ package io.github.just05me.windowshare.viewer
 import android.content.Context
 import android.text.InputType
 import android.text.Selection
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+
+private const val TAG = "WS-KB"
 
 /** Куда уходит набранное на клавиатуре телефона. */
 interface KeySink {
@@ -64,6 +69,7 @@ class RemoteInputView(context: Context, private val sink: KeySink) : View(contex
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        Log.d(TAG, "клавиатура подключилась к полю ввода")
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
             InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -80,8 +86,13 @@ class RemoteInputView(context: Context, private val sink: KeySink) : View(contex
     }
 
     fun show() {
-        requestFocus()
-        imm.showSoftInput(this, 0)
+        val focused = requestFocus()
+        Log.d(TAG, "показать клавиатуру: фокус ${if (focused) "есть" else "НЕТ"}")
+        // После смены фокуса клавиатура подключается не сразу: показываем на следующем кадре.
+        post {
+            imm.showSoftInput(this, 0)
+            ViewCompat.getWindowInsetsController(this)?.show(WindowInsetsCompat.Type.ime())
+        }
     }
 
     fun hide() {
@@ -104,6 +115,7 @@ class RemoteInputView(context: Context, private val sink: KeySink) : View(contex
         private fun sync() {
             val e = editable ?: return
             val now = e.toString()
+            Log.d(TAG, "буфер «$now», отправлено «$sent»")
             if (now != sent) {
                 if (sink.hasModifiers()) {
                     // С Ctrl или Alt буква - это сочетание: Ctrl+C, а не «c».
@@ -190,6 +202,7 @@ class RemoteInputView(context: Context, private val sink: KeySink) : View(contex
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action != KeyEvent.ACTION_DOWN) return true
+            Log.d(TAG, "клавиша ${KeyEvent.keyCodeToString(event.keyCode)}")
             val keysym = Keysym.fromKeyCode(event.keyCode)
             val unicode = event.unicodeChar
             val modifiers = sink.hasModifiers()

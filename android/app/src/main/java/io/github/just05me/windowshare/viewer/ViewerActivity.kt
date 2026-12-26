@@ -7,6 +7,7 @@ import android.view.HapticFeedbackConstants
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -62,7 +63,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -78,11 +78,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.just05me.windowshare.net.Advertiser
+import io.github.just05me.windowshare.net.Laptops
 import io.github.just05me.windowshare.net.Receiver
 import io.github.just05me.windowshare.net.Wire
 import io.github.just05me.windowshare.ui.AppIcons
@@ -100,6 +102,15 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class Phase { Waiting, Connecting, Streaming }
+enum class PairStep { Asking, WaitingLaptop, Done, Failed }
+
+data class PairUi(
+    val laptop: String,
+    val code: String,
+    val step: PairStep = PairStep.Asking,
+    val laptopAccepted: Boolean = false,
+    val error: String? = null,
+)
 enum class Mode { Touch, Trackpad }
 
 class ViewerModel {
@@ -123,6 +134,13 @@ class ViewerModel {
 
     /** Ctrl, Alt, Super, выбранные на панели: действуют на следующую клавишу. */
     var armed by mutableStateOf(emptySet<Int>())
+
+    /** Привязанные ноутбуки (имена) и текущий. */
+    var laptops by mutableStateOf(emptyList<String>())
+    var laptopName by mutableStateOf("")
+
+    /** Идёт привязка нового ноутбука: окно с кодом. */
+    var pair by mutableStateOf<PairUi?>(null)
 
     /** Подсказка к жесту («Обзор», «Переключение окон»), гаснет сама. */
     var hud by mutableStateOf<String?>(null)
@@ -175,9 +193,10 @@ class RemoteKeys(private val receiver: Receiver, private val model: ViewerModel)
  * Пока экран открыт, телефон объявляет себя в сети, и приложение на ноутбуке видит его.
  */
 class ViewerActivity : ComponentActivity(), Receiver.Listener {
-    private val receiver = Receiver(this)
+    private lateinit var receiver: Receiver
     private lateinit var advertiser: Advertiser
     private val model = ViewerModel()
+    private lateinit var keys: RemoteKeys
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -191,6 +210,9 @@ class ViewerActivity : ComponentActivity(), Receiver.Listener {
         advertiser = Advertiser(this)
         model.deviceName = advertiser.deviceName()
         model.reducedMotion = reducedMotion(this)
+        model.laptops = Laptops.load(this).map { it.name }
+        receiver = Receiver(this, model.deviceName, this)
+        keys = RemoteKeys(receiver, model)
         advertiser.start()
         receiver.start()
         // Без этого Wi-Fi телефона засыпает между пакетами: точка доступа копит кадры
@@ -202,7 +224,20 @@ class ViewerActivity : ComponentActivity(), Receiver.Listener {
             setReferenceCounted(false)
             acquire()
         }
-        setContent { AppTheme { ViewerScreen(model, receiver, onClose = ::finish) } }
+        setContent {
+            AppTheme {
+                ViewerScreen(model, receiver, keys, onClose = ::finish)
+                PairingSheet(model) { accept ->
+                    receiver.confirmPairing(accept)
+                    model.pair = model.pair?.let { if (accept) it.copy(step = PairStep.WaitingLaptop) else null }
+                }
+            }
+        }
+        // Невидимое поле ввода - обычный View рядом с Compose, а не внутри него:
+        // так фокус и клавиатура телефона достаются именно ему.
+        val input = RemoteInputView(this, keys)
+        addContentView(input, ViewGroup.LayoutParams(1, 1))
+        keys.input = input
     }
 
     override fun onDestroy() {
@@ -212,9 +247,10 @@ class ViewerActivity : ComponentActivity(), Receiver.Listener {
         super.onDestroy()
     }
 
-    override fun onSession(width: Int, height: Int) = runOnUiThread {
+    override fun onSession(width: Int, height: Int, laptop: String) = runOnUiThread {
         model.videoW = width
         model.videoH = height
+        model.laptopName = laptop
         model.ended = null
         model.phase = Phase.Connecting
     }
@@ -233,13 +269,32 @@ class ViewerActivity : ComponentActivity(), Receiver.Listener {
         model.phase = Phase.Waiting
         model.ended = reason
     }
+
+    override fun onPairCode(laptop: String, code: String) = runOnUiThread {
+        model.pair = PairUi(laptop, code)
+        window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
+    override fun onPairLaptopAccepted() = runOnUiThread {
+        model.pair = model.pair?.copy(laptopAccepted = true)
+    }
+
+    override fun onPaired(laptop: String) = runOnUiThread {
+        model.laptops = Laptops.load(this).map { it.name }
+        model.pair = (model.pair ?: PairUi(laptop, "")).copy(step = PairStep.Done)
+        if (Build.VERSION.SDK_INT >= 30) window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+    }
+
+    override fun onPairFailed(reason: String) = runOnUiThread {
+        model.pair = (model.pair ?: PairUi("", "")).copy(step = PairStep.Failed, error = reason)
+        if (Build.VERSION.SDK_INT >= 30) window.decorView.performHapticFeedback(HapticFeedbackConstants.REJECT)
+    }
 }
 
 @Composable
-private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> Unit) {
+private fun ViewerScreen(model: ViewerModel, receiver: Receiver, keys: RemoteKeys, onClose: () -> Unit) {
     val view = LocalView.current
     val density = LocalDensity.current
-    val keys = remember { RemoteKeys(receiver, model) }
     val imeBottom = WindowInsets.ime.getBottom(density).toFloat()
     val keyboardShown = imeBottom > 0f
     LaunchedEffect(keyboardShown) {
@@ -282,11 +337,6 @@ private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> 
             )
             Box(Modifier.fillMaxSize().pointerInput(model.mode) { remoteGestures(model, receiver, keys, view, toggleKeyboard) })
         }
-        // Невидимое поле ввода: через него работает клавиатура телефона.
-        AndroidView(
-            factory = { ctx -> RemoteInputView(ctx, keys).also { keys.input = it } },
-            modifier = Modifier.size(1.dp).alpha(0f),
-        )
 
         val buttonSize = with(density) { 56.dp.toPx() }
         val margin = with(density) { 16.dp.toPx() }
@@ -473,11 +523,16 @@ private suspend fun PointerInputScope.remoteGestures(
 
 @Composable
 private fun StatusChip(model: ViewerModel, modifier: Modifier) {
-    val text = when (model.phase) {
-        Phase.Waiting -> model.ended?.let { "$it. Жду ноутбук: выберите «${model.deviceName}» в Window Share" }
-            ?: "На ноутбуке в Window Share выберите «${model.deviceName}»"
-        Phase.Connecting -> "Подключаюсь"
-        Phase.Streaming -> null
+    val waiting = if (model.laptops.isEmpty()) {
+        "Не привязан. На ноутбуке в Window Share нажмите «Привязать» рядом с «${model.deviceName}»"
+    } else {
+        "Жду ноутбук «${model.laptops.first()}»: он подключится сам"
+    }
+    val text = when {
+        model.pair != null -> null
+        model.phase == Phase.Waiting -> model.ended?.let { "$it. $waiting" } ?: waiting
+        model.phase == Phase.Connecting -> "Подключаюсь к «${model.laptopName}»"
+        else -> null
     }
     var shown by remember { mutableStateOf(text ?: "") }
     if (text != null) shown = text
@@ -852,5 +907,119 @@ private fun KeyCap(label: String = "", icon: ImageVector? = null, selected: Bool
         } else {
             Text(label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
         }
+    }
+}
+
+// ---------- Привязка ноутбука ----------
+
+/**
+ * Окно привязки: ноутбук, шестизначный код и «Привязать». Код должен совпасть с кодом
+ * на ноутбуке: так никто в сети не подменит ключи. Появляется из середины с пружиной,
+ * фон затемняется; после привязки гаснет само.
+ */
+@Composable
+private fun PairingSheet(model: ViewerModel, onDecision: (Boolean) -> Unit) {
+    val pair = model.pair
+    var shown by remember { mutableStateOf(pair) }
+    if (pair != null) shown = pair
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(pair != null) {
+        val target = if (pair != null) 1f else 0f
+        if (model.reducedMotion) progress.animateTo(target, tween(150)) else progress.animateTo(target, appleSpring(1f, 0.32f))
+    }
+    LaunchedEffect(pair?.step) {
+        if (pair?.step == PairStep.Done) {
+            delay(1400)
+            model.pair = null
+        }
+    }
+    val p = shown ?: return
+    if (progress.value <= 0.01f) return
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = progress.value }
+            .background(Color(0x99000000))
+            .pointerInput(Unit) { detectTapGestures { } },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .width(340.dp)
+                .graphicsLayer {
+                    val s = 0.9f + 0.1f * progress.value
+                    scaleX = s
+                    scaleY = s
+                }
+                .shadow(24.dp, RoundedCornerShape(26.dp))
+                .clip(RoundedCornerShape(26.dp))
+                .background(Glass)
+                .border(1.dp, GlassEdge, RoundedCornerShape(26.dp))
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier.size(56.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(AppIcons.Laptop, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            }
+            Text(
+                when (p.step) {
+                    PairStep.Done -> "Привязано"
+                    PairStep.Failed -> "Не привязано"
+                    else -> "Привязать ноутбук"
+                },
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (p.laptop.isNotEmpty()) {
+                Text("«${p.laptop}»", color = Color(0xFFAEAEB2), style = MaterialTheme.typography.bodyMedium)
+            }
+            if (p.step != PairStep.Failed && p.code.isNotEmpty()) {
+                Text(
+                    p.code,
+                    color = Color.White,
+                    style = MaterialTheme.typography.headlineLarge.copy(letterSpacing = 4.sp),
+                )
+            }
+            Text(
+                when (p.step) {
+                    PairStep.Asking -> "Код такой же, как на ноутбуке?"
+                    PairStep.WaitingLaptop -> "Жду подтверждения на ноутбуке"
+                    PairStep.Done -> "Теперь ноутбук подключается к этому телефону сам"
+                    PairStep.Failed -> p.error ?: "Привязка не удалась"
+                },
+                color = if (p.step == PairStep.Failed) MaterialTheme.colorScheme.error else Color(0xFFAEAEB2),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (p.laptopAccepted && p.step != PairStep.Done && p.step != PairStep.Failed) {
+                Text("На ноутбуке подтвердили", color = Color(0xFF30D158), style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(4.dp))
+            when (p.step) {
+                PairStep.Asking -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SheetButton("Отмена", primary = false, modifier = Modifier.weight(1f)) { onDecision(false) }
+                    SheetButton("Привязать", primary = true, modifier = Modifier.weight(1f)) { onDecision(true) }
+                }
+                PairStep.Failed -> SheetButton("Закрыть", primary = false, modifier = Modifier.fillMaxWidth()) { model.pair = null }
+                else -> {}
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetButton(label: String, primary: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(
+        modifier
+            .height(48.dp)
+            .pressable(onClick = onClick)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (primary) MaterialTheme.colorScheme.primary else Color(0x33FFFFFF)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge)
     }
 }

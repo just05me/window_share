@@ -10,6 +10,8 @@ import android.util.Log
 /**
  * Объявляет телефон в домашней сети (mDNS, служба `_windowshare._udp`), пока открыт экран
  * показа. Приложение на ноутбуке находит телефон само: адрес вписывать не нужно.
+ * В записи - отпечаток ключа телефона (id) и версия протокола (v): по отпечатку ноутбук
+ * узнаёт привязанный телефон и подключается к нему сам.
  */
 class Advertiser(private val context: Context) {
     private val nsd = context.getSystemService(NsdManager::class.java)
@@ -26,6 +28,8 @@ class Advertiser(private val context: Context) {
             serviceName = deviceName()
             serviceType = Wire.SERVICE_TYPE
             this.port = port
+            setAttribute("id", Secure.hex(Identity.load(context).id))
+            setAttribute("v", Wire.VERSION.toString())
         }
         val l = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {

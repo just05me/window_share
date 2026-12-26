@@ -4,15 +4,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Протокол window_share v1 поверх UDP. Полное описание - desktop/src/proto.rs.
+ * Протокол window_share v2 поверх UDP (зашифрован, см. Secure.kt). Описание - desktop/src/proto.rs.
  * Пакет не больше 1200 байт, общий заголовок 8 байт: магия, версия, тип, флаги, сеанс.
  */
 object Wire {
     const val MAGIC = 0x57
-    const val VERSION = 1
+    const val VERSION = 2
     const val HEADER = 8
     const val VIDEO_HEADER = HEADER + 18
-    const val PAYLOAD = 1200 - VIDEO_HEADER
+    /** Место под номер пакета и метку шифрования оставлено. */
+    const val PAYLOAD = 1200 - VIDEO_HEADER - 24
     const val PORT = 8791
     const val SERVICE_TYPE = "_windowshare._udp"
 
@@ -28,6 +29,11 @@ object Wire {
     const val T_INPUT = 0x40
     const val T_INPUT_ACK = 0x41
     const val T_BYE = 0x50
+    const val T_PAIR_HELLO = 0x60
+    const val T_PAIR_COMMIT = 0x61
+    const val T_PAIR_NONCE = 0x62
+    const val T_PAIR_REVEAL = 0x63
+    const val T_PAIR_CONFIRM = 0x64
 
     const val F_KEYFRAME = 0x01
 

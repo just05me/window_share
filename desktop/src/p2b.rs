@@ -24,6 +24,7 @@ use gstreamer_app as gst_app;
 use zbus::blocking::Connection;
 
 use crate::capture::mark_upstream_live;
+use crate::crypto::{Identity, Initiator, Link};
 use crate::keyboard::Keyboard;
 use crate::mutter::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorMode, RemoteDesktop};
 use crate::proto::{self, Input};
@@ -34,15 +35,13 @@ pub fn random_u32() -> Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-/// Новый ключ из 6 цифр.
-pub fn new_token() -> Result<String> {
-    Ok(format!("{:06}", random_u32()? % 1_000_000))
-}
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub phone: SocketAddr,
-    pub token: String,
+    /// Открытый ключ привязанного телефона. Без ключа - открытый протокол версии 1,
+    /// только для проверок на этом же ноутбуке (адрес 127.0.0.1).
+    pub phone_key: Option<[u8; 32]>,
     pub bitrate_kbps: u32,
     pub h265: bool,
     /// Доля пакетов чётности.
@@ -136,16 +135,37 @@ pub fn run(opts: &Options, stop: &AtomicBool, on_event: &(dyn Fn(Event) + Send +
     )));
     on_event(Event::Calling);
 
-    // Начало сеанса: HELLO, пока телефон не ответит.
-    let mut hello = proto::header(proto::T_HELLO, 0, session);
-    hello.extend_from_slice(opts.token.as_bytes());
-    hello.extend_from_slice(&(width as u16).to_le_bytes());
-    hello.extend_from_slice(&(height as u16).to_le_bytes());
-    hello.push(if opts.h265 { proto::CODEC_H265 } else { proto::CODEC_H264 });
+    // Начало сеанса: HELLO, пока телефон не ответит. С ключом - рукопожатие Noise KK.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(width as u16).to_le_bytes());
+    payload.extend_from_slice(&(height as u16).to_le_bytes());
+    payload.push(if opts.h265 { proto::CODEC_H265 } else { proto::CODEC_H264 });
+    let mut initiator = None;
+    let hello = match &opts.phone_key {
+        Some(key) => {
+            let me = Identity::load_or_create()?;
+            let mut hs = Initiator::new(&me, key)?;
+            let mut hello = proto::header(proto::T_HELLO, 0, session);
+            hello.extend_from_slice(&me.id());
+            hello.extend_from_slice(&hs.first(&payload)?);
+            initiator = Some(hs);
+            hello
+        }
+        None => {
+            if !opts.phone.ip().is_loopback() {
+                anyhow::bail!("без ключа телефона можно показывать только на 127.0.0.1 (проверки)");
+            }
+            let mut hello = proto::header_v(proto::VERSION_PLAIN, proto::T_HELLO, 0, session);
+            hello.extend_from_slice(b"000000");
+            hello.extend_from_slice(&payload);
+            hello
+        }
+    };
     socket.set_read_timeout(Some(Duration::from_millis(300)))?;
     let mut buf = [0u8; 2048];
     let calling_since = Instant::now();
-    loop {
+    let version = if initiator.is_some() { proto::VERSION } else { proto::VERSION_PLAIN };
+    let reply = loop {
         if stop.load(Ordering::Relaxed) {
             on_event(Event::Stopped("отменено".into()));
             return Ok(());
@@ -157,19 +177,57 @@ pub fn run(opts: &Options, stop: &AtomicBool, on_event: &(dyn Fn(Event) + Send +
         }
         let _ = socket.send(&hello);
         if let Ok(n) = socket.recv(&mut buf)
-            && let Some((proto::T_HELLO_ACK, _, s, body)) = proto::parse(&buf[..n])
+            && let Some((proto::T_HELLO_ACK, _, s, body)) = proto::parse(&buf[..n], version)
             && s == session
-            && body.starts_with(opts.token.as_bytes())
         {
-            break;
+            break body.to_vec();
         }
-    }
+    };
+    let wire = Arc::new(match initiator {
+        Some(hs) => match hs.finish(&reply) {
+            Ok(link) => Wire::Sealed(link),
+            Err(_) => {
+                on_event(Event::Stopped("телефон не подтвердил ключ: привяжите его заново".into()));
+                return Ok(());
+            }
+        },
+        None => Wire::Plain,
+    });
+    // Первый зашифрованный пакет: по нему телефон принимает новый сеанс.
+    let _ = socket.send(&wire.seal(proto::T_ALIVE, 0, session, &u32::MAX.to_le_bytes()));
     on_event(Event::Connected);
     on_event(Event::Log("Телефон ответил, показываю экран".into()));
     let mut window = if opts.measure { Some(ProbeWindow::open()?) } else { None };
-    let result = stream(opts, &conn, &connector, width, height, &socket, session, stop, &mut window, on_event);
-    let _ = socket.send(&proto::header(proto::T_BYE, 0, session));
+    let result = stream(opts, &conn, &connector, width, height, &socket, &wire, session, stop, &mut window, on_event);
+    let _ = socket.send(&wire.seal(proto::T_BYE, 0, session, &[]));
     result
+}
+
+/// Как пакеты уходят в сеть и приходят из неё: зашифрованно (телефон) или открыто
+/// (только проверки на этом же ноутбуке).
+pub enum Wire {
+    Sealed(Link),
+    Plain,
+}
+
+impl Wire {
+    pub fn seal(&self, kind: u8, flags: u8, session: u32, body: &[u8]) -> Vec<u8> {
+        match self {
+            Wire::Sealed(link) => link.seal(kind, flags, session, body),
+            Wire::Plain => {
+                let mut p = proto::header_v(proto::VERSION_PLAIN, kind, flags, session);
+                p.extend_from_slice(body);
+                p
+            }
+        }
+    }
+
+    pub fn open(&self, packet: &[u8]) -> Option<(u8, u8, u32, Vec<u8>)> {
+        match self {
+            Wire::Sealed(link) => link.open(packet),
+            Wire::Plain => proto::parse(packet, proto::VERSION_PLAIN).map(|(k, f, s, b)| (k, f, s, b.to_vec())),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,6 +238,7 @@ fn stream(
     width: i32,
     height: i32,
     socket: &Arc<UdpSocket>,
+    wire: &Arc<Wire>,
     session: u32,
     stop: &AtomicBool,
     window: &mut Option<ProbeWindow>,
@@ -219,6 +278,7 @@ fn stream(
     let flip_ms: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let socket = socket.clone();
+        let wire = wire.clone();
         let counters = counters.clone();
         let flip_at = flip_at.clone();
         let flip_ms = flip_ms.clone();
@@ -235,8 +295,9 @@ fn stream(
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                     let id = frame_id.fetch_add(1, Ordering::Relaxed);
                     let ts = started.elapsed().as_micros() as u32;
-                    for packet in proto::packetize(session, id, map.as_slice(), keyframe, ts, fec) {
-                        if socket.send(&packet).is_ok() {
+                    let flags = if keyframe { proto::F_KEYFRAME } else { 0 };
+                    for (kind, body) in proto::packetize(id, map.as_slice(), ts, fec) {
+                        if socket.send(&wire.seal(kind, flags, session, &body)).is_ok() {
                             counters.packets.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -298,9 +359,8 @@ fn stream(
             // Экран неподвижен, кадров нет: даём телефону знать, что ноутбук на связи.
             let since_frame = (started.elapsed().as_millis() as u64).saturating_sub(counters.last_frame_ms.load(Ordering::Relaxed));
             if since_frame >= 300 && last_alive.elapsed() >= Duration::from_millis(300) {
-                let mut alive = proto::header(proto::T_ALIVE, 0, session);
-                alive.extend_from_slice(&counters.last_frame.load(Ordering::Relaxed).to_le_bytes());
-                let _ = socket.send(&alive);
+                let last = counters.last_frame.load(Ordering::Relaxed).to_le_bytes();
+                let _ = socket.send(&wire.seal(proto::T_ALIVE, 0, session, &last));
                 last_alive = Instant::now();
             }
             if last_report.elapsed() >= Duration::from_secs(1) {
@@ -315,16 +375,15 @@ fn stream(
                 last_report = Instant::now();
             }
             let Ok(n) = socket.recv(&mut buf) else { continue };
-            let Some((kind, _, s, body)) = proto::parse(&buf[..n]) else { continue };
+            let Some((kind, _, s, body)) = wire.open(&buf[..n]) else { continue };
+            let body = body.as_slice();
             if s != session {
                 continue;
             }
             last_seen = Instant::now();
             match kind {
                 proto::T_PROBE if body.len() >= 4 => {
-                    let mut pong = proto::header(proto::T_PONG, 0, session);
-                    pong.extend_from_slice(&body[..4]);
-                    let _ = socket.send(&pong);
+                    let _ = socket.send(&wire.seal(proto::T_PONG, 0, session, &body[..4]));
                     if let Some(w) = window.as_mut() {
                         *flip_at.lock().unwrap() = Some(Instant::now());
                         w.flip();
@@ -351,9 +410,7 @@ fn stream(
                         continue;
                     }
                     // Надёжный ввод: подтверждаем всегда, выполняем один раз и по порядку.
-                    let mut ack = proto::header(proto::T_INPUT_ACK, 0, session);
-                    ack.extend_from_slice(&input.seq.to_le_bytes());
-                    let _ = socket.send(&ack);
+                    let _ = socket.send(&wire.seal(proto::T_INPUT_ACK, 0, session, &input.seq.to_le_bytes()));
                     for ready in ordered.push(input) {
                         stats.presses += 1;
                         let _ = input_tx.send(ready);
@@ -467,18 +524,28 @@ fn execute(rd: &RemoteDesktop, keyboard: &mut Keyboard, w: f64, h: f64, input: &
 
 /// Команда `window-share p2b-serve`: один сеанс с печатью в терминал (для замеров).
 pub fn serve(phone: SocketAddr, bitrate_kbps: u32) -> Result<()> {
+    // Без ключа можно только на этом же ноутбуке (поддельный телефон для проверок);
+    // с WS_PHONE_ID и там шифруется (поддельный телефон v2: window-share fake-phone).
+    let phone_key = if phone.ip().is_loopback() && std::env::var_os("WS_PHONE_ID").is_none() {
+        None
+    } else {
+        let peers = crate::crypto::load_peers();
+        let peer = match std::env::var("WS_PHONE_ID") {
+            Ok(id) => peers.into_iter().find(|p| p.id_hex() == id),
+            Err(_) => peers.into_iter().next(),
+        }
+        .context("телефон не привязан: сначала window-share pair АДРЕС_ТЕЛЕФОНА")?;
+        println!("Телефон {} ({})", peer.name, peer.id_hex());
+        Some(peer.public)
+    };
     let opts = Options {
         phone,
-        token: match std::env::var("WS_TOKEN") {
-            Ok(t) if t.len() == 6 => t,
-            _ => new_token()?,
-        },
+        phone_key,
         bitrate_kbps,
         h265: std::env::var("WS_CODEC").as_deref() == Ok("h265"),
         fec: std::env::var("WS_FEC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15),
         measure: std::env::var_os("WS_NO_MEASURE").is_none(),
     };
-    println!("П2б: ключ {}", opts.token);
     let stop = AtomicBool::new(false);
     let tick = AtomicU32::new(0);
     let printer = move |event: Event| match event {
