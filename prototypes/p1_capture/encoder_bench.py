@@ -32,19 +32,26 @@ BITRATE_KBPS = 12000
 LOOP_FRAMES = 20
 WARMUP_FRAMES = 30
 
-# Вариант: (формат на входе кодировщика, кодировщик).
-# Свободный драйвер intel-media-va-driver на Kaby Lake даёт vah264lpenc только
-# с постоянным качеством (cqp), поэтому битрейт у va-вариантов не задаётся.
+CPU_NV12 = ("videoconvert n-threads=4", "video/x-raw,format=NV12")
+CPU_I420 = ("videoconvert n-threads=4", "video/x-raw,format=I420")
+GPU_NV12 = ("vapostproc", "video/x-raw(memory:VAMemory),format=NV12")
+LP_CQP = "vah264lpenc rate-control=cqp qpi=24 qpp=26 key-int-max=600 b-frames=0 ref-frames=1 target-usage=7"
+VME = f"vah264enc bitrate={BITRATE_KBPS} key-int-max=600 b-frames=0 ref-frames=1 target-usage=7"
+
+# Вариант: (перевод цвета, формат после него, кодировщик).
+# vah264lpenc умеет только cqp (постоянное качество, без битрейта).
+# vapostproc и vah264enc есть только с несвободным драйвером intel-media-va-driver-non-free.
 CONFIGS = {
-    "va-fast": ("NV12", "vah264lpenc rate-control=cqp qpi=24 qpp=26 key-int-max=600 "
-                "b-frames=0 ref-frames=1 target-usage=7"),
-    "va-balanced": ("NV12", "vah264lpenc rate-control=cqp qpi=24 qpp=26 key-int-max=600 "
-                    "b-frames=0 ref-frames=1 target-usage=4"),
-    "x264": ("I420", f"x264enc tune=zerolatency speed-preset=ultrafast bitrate={BITRATE_KBPS} "
+    "cpu+lp-cqp": (*CPU_NV12, LP_CQP),
+    "gpu+lp-cqp": (*GPU_NV12, LP_CQP),
+    "gpu+cbr": (*GPU_NV12, f"{VME} rate-control=cbr cpb-size={BITRATE_KBPS // 6}"),
+    "gpu+vcm": (*GPU_NV12, f"{VME} rate-control=vcm"),
+    "x264": (*CPU_I420, f"x264enc tune=zerolatency speed-preset=ultrafast bitrate={BITRATE_KBPS} "
              "key-int-max=600 bframes=0"),
-    "openh264": ("I420", f"openh264enc usage-type=screen rate-control=bitrate "
+    "openh264": (*CPU_I420, f"openh264enc usage-type=screen rate-control=bitrate "
                  f"bitrate={BITRATE_KBPS * 1000} complexity=low gop-size=600"),
 }
+DEFAULT = ["cpu+lp-cqp", "gpu+lp-cqp", "gpu+cbr", "gpu+vcm", "x264"]
 
 
 def pct(values, p):
@@ -73,10 +80,10 @@ def prerender():
 
 
 def run(name, config, seconds, frames, caps):
-    fmt, encoder = config
+    converter, conv_caps, encoder = config
     desc = (
         f"appsrc name=src is-live=true format=time do-timestamp=true ! "
-        f"videoconvert name=conv n-threads=4 ! video/x-raw,format={fmt} ! "
+        f"{converter} name=conv ! {conv_caps} ! "
         f"{encoder} name=enc ! h264parse ! fakesink sync=false"
     )
     try:
@@ -178,7 +185,7 @@ def main():
     parser.add_argument("--only", help="через запятую: " + ",".join(CONFIGS))
     args = parser.parse_args()
     Gst.init(None)
-    names = args.only.split(",") if args.only else list(CONFIGS)
+    names = args.only.split(",") if args.only else DEFAULT
     frames, caps = prerender()
     print(f"Картинка {WIDTH}x{HEIGHT} @ {FPS}, битрейт x264 и openh264 {BITRATE_KBPS / 1000:.0f} Мбит/с, "
           f"{args.seconds:.0f} с на вариант")
