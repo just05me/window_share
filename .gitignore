@@ -1,0 +1,32 @@
+# Rust
+target/
+
+# Android
+.gradle/
+.kotlin/
+build/
+local.properties
+captures/
+*.iml
+*.apk
+*.aab
+
+# Ключи и локальные настройки
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+*.local.toml
+config.local.*
+
+# Python
+__pycache__/
+*.pyc
+
+# Редакторы и Claude Code
+.idea/
+.vscode/
+*.swp
+.DS_Store
+.claude/settings.local.json
