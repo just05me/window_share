@@ -1,106 +1,114 @@
 package io.github.just05me.windowshare
 
-import android.os.Build
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import io.github.just05me.windowshare.ui.AppIcons
+import io.github.just05me.windowshare.ui.AppTheme
+import io.github.just05me.windowshare.ui.pressable
+import io.github.just05me.windowshare.viewer.ViewerActivity
 
-/** Главный экран: карточка ноутбука, кнопка «Подключиться» и настройки. */
+/** Главный экран: одно главное действие - «Подключиться». */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             AppTheme {
-                HomeScreen(laptopOnline = true, onConnect = ::openViewer, onSettings = {})
+                HomeScreen(onConnect = { startActivity(Intent(this, ViewerActivity::class.java)) })
             }
         }
     }
 }
 
-/** Экран показа пока есть только в отладочной сборке (прототип П2б). */
-private fun ComponentActivity.openViewer() {
-    val intent = android.content.Intent().setClassName(packageName, "$packageName.p2b.P2bActivity")
-    runCatching { startActivity(intent) }
-}
-
 @Composable
-fun AppTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val colors = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
-    }
-    MaterialTheme(colorScheme = colors, content = content)
-}
+fun HomeScreen(onConnect: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 20.dp),
+    ) {
+        Spacer(Modifier.height(40.dp))
+        Text("Window Share", style = MaterialTheme.typography.headlineLarge, color = colors.onBackground)
+        Spacer(Modifier.height(4.dp))
+        Text("Экран ноутбука на телефоне", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+        Spacer(Modifier.height(28.dp))
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun HomeScreen(laptopOnline: Boolean, onConnect: () -> Unit, onSettings: () -> Unit) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.app_name)) },
-                actions = { TextButton(onClick = onSettings) { Text(stringResource(R.string.settings)) } },
-            )
-        },
-    ) { padding ->
         Column(
-            modifier = Modifier.padding(padding).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(colors.surface).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            LaptopCard(online = laptopOnline, onConnect = onConnect)
-            Text(
-                text = stringResource(R.string.not_paired),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-fun LaptopCard(online: Boolean, onConnect: () -> Unit) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(stringResource(R.string.laptop), style = MaterialTheme.typography.titleLarge)
-            Text(
-                text = stringResource(if (online) R.string.online else R.string.offline),
-                color = if (online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-            )
-            Button(onClick = onConnect, enabled = online, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.connect))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape).background(colors.primary.copy(alpha = 0.15f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(AppIcons.Laptop, contentDescription = null, tint = colors.primary)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Ноутбук", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                    Text(
+                        "Приложение Window Share на ноутбуке найдёт этот телефон само",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
             }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .pressable(onClick = onConnect)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.primary),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("Подключиться", style = MaterialTheme.typography.labelLarge, color = colors.onPrimary)
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(AppIcons.Wifi, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            Text(
+                "Телефон и ноутбук должны быть в одной сети Wi-Fi. Через мобильный интернет - следующий шаг.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
         }
     }
 }
@@ -108,5 +116,5 @@ fun LaptopCard(online: Boolean, onConnect: () -> Unit) {
 @Preview(showBackground = true)
 @Composable
 private fun HomeScreenPreview() {
-    AppTheme { HomeScreen(laptopOnline = true, onConnect = {}, onSettings = {}) }
+    AppTheme { HomeScreen(onConnect = {}) }
 }

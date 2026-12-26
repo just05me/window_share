@@ -18,6 +18,6 @@
 ## Устройство репозитория
 
 - `desktop/` - приложение для ноутбука (Rust, GStreamer, GTK 4).
-- `android/` - приложение для телефона (Kotlin, Jetpack Compose, WebRTC).
+- `android/` - приложение для телефона (Kotlin, Jetpack Compose).
 - `server/` - сервер-посредник для работы через интернет (этап 2).
 - `prototypes/` - проверки рискованных мест.

@@ -139,9 +139,15 @@ pub fn run(opts: &Options, stop: &AtomicBool, on_event: &(dyn Fn(Event) + Send +
     hello.push(if opts.h265 { proto::CODEC_H265 } else { proto::CODEC_H264 });
     socket.set_read_timeout(Some(Duration::from_millis(300)))?;
     let mut buf = [0u8; 2048];
+    let calling_since = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             on_event(Event::Stopped("отменено".into()));
+            return Ok(());
+        }
+        // Телефон в списке, но не отвечает: например, экран показа на нём уже закрыт.
+        if calling_since.elapsed() > Duration::from_secs(15) {
+            on_event(Event::Stopped("телефон не ответил за 15 с, откройте на нём экран показа".into()));
             return Ok(());
         }
         let _ = socket.send(&hello);

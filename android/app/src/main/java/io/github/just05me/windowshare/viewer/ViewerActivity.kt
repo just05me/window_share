@@ -1,0 +1,550 @@
+package io.github.just05me.windowshare.viewer
+
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector2D
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import io.github.just05me.windowshare.net.Advertiser
+import io.github.just05me.windowshare.net.Receiver
+import io.github.just05me.windowshare.net.Wire
+import io.github.just05me.windowshare.ui.AppIcons
+import io.github.just05me.windowshare.ui.AppTheme
+import io.github.just05me.windowshare.ui.Glass
+import io.github.just05me.windowshare.ui.GlassEdge
+import io.github.just05me.windowshare.ui.appleSpring
+import io.github.just05me.windowshare.ui.clampRubber
+import io.github.just05me.windowshare.ui.project
+import io.github.just05me.windowshare.ui.reducedMotion
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+enum class Phase { Waiting, Connecting, Streaming }
+enum class Mode { Touch, Trackpad }
+
+class ViewerModel {
+    var phase by mutableStateOf(Phase.Waiting)
+    var videoW by mutableIntStateOf(1920)
+    var videoH by mutableIntStateOf(1080)
+    var fps by mutableDoubleStateOf(0.0)
+    var decodeMs by mutableDoubleStateOf(0.0)
+    var mode by mutableStateOf(Mode.Touch)
+    var menuOpen by mutableStateOf(false)
+    var ended by mutableStateOf<String?>(null)
+    var deviceName = ""
+    var reducedMotion = false
+
+    // Курсор в режиме тачпада, доля ширины и высоты экрана ноутбука.
+    var cursorX = 0.5f
+    var cursorY = 0.5f
+}
+
+/**
+ * Экран показа: картинка ноутбука во весь экран телефона и управление пальцем.
+ * Пока экран открыт, телефон объявляет себя в сети, и приложение на ноутбуке видит его.
+ */
+class ViewerActivity : ComponentActivity(), Receiver.Listener {
+    private val receiver = Receiver(this)
+    private lateinit var advertiser: Advertiser
+    private val model = ViewerModel()
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        advertiser = Advertiser(this)
+        model.deviceName = advertiser.deviceName()
+        model.reducedMotion = reducedMotion(this)
+        advertiser.start()
+        receiver.start()
+        // Без этого Wi-Fi телефона засыпает между пакетами: точка доступа копит кадры
+        // и отдаёт их пачками с опозданием, часть теряется.
+        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        val lockMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wifi.createWifiLock(lockMode, "windowshare:viewer").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        setContent { AppTheme { ViewerScreen(model, receiver, onClose = ::finish) } }
+    }
+
+    override fun onDestroy() {
+        wifiLock?.release()
+        advertiser.stop()
+        receiver.stop()
+        super.onDestroy()
+    }
+
+    override fun onSession(width: Int, height: Int) = runOnUiThread {
+        model.videoW = width
+        model.videoH = height
+        model.ended = null
+        model.phase = Phase.Connecting
+    }
+
+    override fun onFirstFrame() = runOnUiThread {
+        model.phase = Phase.Streaming
+        if (Build.VERSION.SDK_INT >= 30) window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+    }
+
+    override fun onStats(fps: Double, decodeMs: Double) = runOnUiThread {
+        model.fps = fps
+        model.decodeMs = decodeMs
+    }
+
+    override fun onEnded(reason: String) = runOnUiThread {
+        model.phase = Phase.Waiting
+        model.ended = reason
+    }
+}
+
+@Composable
+private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> Unit) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    BackHandler { if (model.menuOpen) model.menuOpen = false else onClose() }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        val screenW = constraints.maxWidth.toFloat()
+        val screenH = constraints.maxHeight.toFloat()
+        val aspect = model.videoW.toFloat() / model.videoH
+        val videoW = if (screenW / screenH > aspect) screenH * aspect else screenW
+        val videoH = videoW / aspect
+        Box(Modifier.align(Alignment.Center).size(with(density) { videoW.toDp() }, with(density) { videoH.toDp() })) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(h: SurfaceHolder) = receiver.setSurface(h.surface)
+                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                            override fun surfaceDestroyed(h: SurfaceHolder) = receiver.setSurface(null)
+                        })
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(Modifier.fillMaxSize().pointerInput(model.mode) { remoteGestures(model, receiver, view) })
+        }
+
+        val buttonSize = with(density) { 56.dp.toPx() }
+        val margin = with(density) { 16.dp.toPx() }
+        val button = remember { Animatable(Offset(screenW - buttonSize - margin, (screenH - buttonSize) / 2), Offset.VectorConverter) }
+        StatusChip(model, Modifier.align(Alignment.TopCenter).padding(top = 16.dp))
+        FloatingControl(model, button, screenW, screenH, buttonSize, margin)
+        ControlMenu(model, button.value, buttonSize, screenW, screenH, onClose)
+    }
+}
+
+// ---------- Жесты на картинке ----------
+
+/**
+ * «Касание»: палец - это указатель. Касание - щелчок, удержание - правый щелчок,
+ * ведение - перетаскивание с зажатой кнопкой.
+ * «Тачпад»: палец ведёт указатель от текущего места. Касание - щелчок,
+ * касание двумя пальцами - правый щелчок, удержание и ведение - перетаскивание.
+ * В обоих режимах два пальца - прокрутка.
+ */
+private suspend fun PointerInputScope.remoteGestures(model: ViewerModel, r: Receiver, view: View) {
+    val slop = viewConfiguration.touchSlop
+    val longPressMs = 450L
+    val stepPx = 32.dp.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val mode = model.mode
+        val w = size.width.toFloat().coerceAtLeast(1f)
+        val h = size.height.toFloat().coerceAtLeast(1f)
+        val start = down.position
+        val t0 = down.uptimeMillis
+        var last = start
+        var maxPointers = 1
+        var moved = false
+        var holding = false
+        var longPressed = false
+        var scrollX = 0f
+        var scrollY = 0f
+        // Отклик сразу при касании: в режиме «касание» указатель встаёт под палец.
+        if (mode == Mode.Touch) r.move(start.x / w, start.y / h)
+        var lastTime = t0
+        while (true) {
+            // Удержание отсчитывается от касания, мелкие движения пальца в пределах допуска его не сбрасывают.
+            val event = if (!moved && !longPressed && maxPointers == 1) {
+                withTimeoutOrNull((longPressMs - (lastTime - t0)).coerceAtLeast(1L)) { awaitPointerEvent() }
+            } else {
+                awaitPointerEvent()
+            }
+            if (event == null) {
+                // Палец держат на месте: удержание.
+                longPressed = true
+                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                if (mode == Mode.Touch) {
+                    r.click(Wire.BUTTON_RIGHT)
+                } else {
+                    r.button(Wire.BUTTON_LEFT, true)
+                    holding = true
+                }
+                continue
+            }
+            lastTime = event.changes.firstOrNull()?.uptimeMillis ?: lastTime
+            val pressed = event.changes.filter { it.pressed }
+            if (pressed.isEmpty()) break
+            maxPointers = maxOf(maxPointers, pressed.size)
+            val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
+            val delta = centroid - last
+            if (pressed.size >= 2) {
+                moved = true
+                if (holding) {
+                    r.button(Wire.BUTTON_LEFT, false)
+                    holding = false
+                }
+                // Естественная прокрутка: палец вверх - содержимое вверх (колесо вниз).
+                scrollY -= delta.y
+                scrollX -= delta.x
+                val sy = (scrollY / stepPx).toInt()
+                val sx = (scrollX / stepPx).toInt()
+                if (sy != 0 || sx != 0) {
+                    r.scroll(sx, sy)
+                    scrollY -= sy * stepPx
+                    scrollX -= sx * stepPx
+                }
+            } else if (maxPointers == 1) {
+                if (!moved && (centroid - start).getDistance() > slop) {
+                    moved = true
+                    if (mode == Mode.Touch && !longPressed) {
+                        r.button(Wire.BUTTON_LEFT, true)
+                        holding = true
+                    }
+                }
+                if (mode == Mode.Touch) {
+                    if (moved) r.move(centroid.x / w, centroid.y / h)
+                } else if (moved || holding) {
+                    val k = 1.6f
+                    model.cursorX = (model.cursorX + delta.x / w * k).coerceIn(0f, 1f)
+                    model.cursorY = (model.cursorY + delta.y / h * k).coerceIn(0f, 1f)
+                    r.move(model.cursorX, model.cursorY)
+                }
+            }
+            last = centroid
+            event.changes.forEach { it.consume() }
+        }
+        if (holding) {
+            r.button(Wire.BUTTON_LEFT, false)
+        } else if (!moved && !longPressed) {
+            r.click(if (maxPointers >= 2) Wire.BUTTON_RIGHT else Wire.BUTTON_LEFT)
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+}
+
+// ---------- Плашка состояния ----------
+
+@Composable
+private fun StatusChip(model: ViewerModel, modifier: Modifier) {
+    val text = when (model.phase) {
+        Phase.Waiting -> model.ended?.let { "$it. Жду ноутбук: выберите «${model.deviceName}» в Window Share" }
+            ?: "На ноутбуке в Window Share выберите «${model.deviceName}»"
+        Phase.Connecting -> "Подключаюсь"
+        Phase.Streaming -> null
+    }
+    var shown by remember { mutableStateOf(text ?: "") }
+    if (text != null) shown = text
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(text != null) {
+        val target = if (text != null) 1f else 0f
+        if (model.reducedMotion) progress.animateTo(target, tween(150)) else progress.animateTo(target, appleSpring(1f, 0.35f))
+    }
+    if (progress.value <= 0.01f) return
+    Row(
+        modifier
+            .graphicsLayer {
+                alpha = progress.value
+                // Приходит сверху и уходит туда же.
+                translationY = (1f - progress.value) * -24.dp.toPx()
+            }
+            .clip(RoundedCornerShape(20.dp))
+            .background(Glass)
+            .border(1.dp, GlassEdge, RoundedCornerShape(20.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (model.phase != Phase.Streaming) PulseDot(model.reducedMotion)
+        Text(shown, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun PulseDot(reduced: Boolean) {
+    val alpha = if (reduced) {
+        1f
+    } else {
+        val t = rememberInfiniteTransition(label = "pulse")
+        t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(700, easing = LinearEasing), RepeatMode.Reverse), label = "dot").value
+    }
+    Box(Modifier.size(8.dp).graphicsLayer { this.alpha = alpha }.clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+}
+
+// ---------- Плавающая кнопка ----------
+
+/**
+ * Тянется точно за пальцем (с той точки, где её взяли). После броска летит по инерции
+ * к ближайшему краю: место приземления считается по скорости пальца, пружина начинает
+ * с той же скорости, без шва. За краем экрана - мягкий упор. Касание открывает меню.
+ */
+@Composable
+private fun FloatingControl(
+    model: ViewerModel,
+    offset: Animatable<Offset, AnimationVector2D>,
+    screenW: Float,
+    screenH: Float,
+    size: Float,
+    margin: Float,
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    var pressed by remember { mutableStateOf(false) }
+    val scale = remember { Animatable(1f) }
+    LaunchedEffect(pressed) { scale.animateTo(if (pressed) 0.9f else 1f, appleSpring(1f, 0.2f)) }
+    val maxX = screenW - size - margin
+    val maxY = screenH - size - margin
+    val anchors = listOf(
+        Offset(margin, margin), Offset(margin, (screenH - size) / 2), Offset(margin, maxY),
+        Offset(maxX, margin), Offset(maxX, (screenH - size) / 2), Offset(maxX, maxY),
+    )
+    Box(
+        Modifier
+            .offset { IntOffset(offset.value.x.roundToInt(), offset.value.y.roundToInt()) }
+            .size(56.dp)
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            }
+            .shadow(14.dp, CircleShape)
+            .clip(CircleShape)
+            .background(Glass)
+            .border(1.dp, GlassEdge, CircleShape)
+            .pointerInput(screenW, screenH) {
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    pressed = true
+                    // Перехват на лету: движение продолжается с того места, где кнопка сейчас на экране.
+                    scope.launch { offset.stop() }
+                    tracker.resetTracking()
+                    var raw = offset.value
+                    tracker.addPosition(down.uptimeMillis, raw + down.position)
+                    var dragged = false
+                    var travelled = 0f
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val d = change.positionChange()
+                        travelled += d.getDistance()
+                        if (!dragged && travelled > viewConfiguration.touchSlop) dragged = true
+                        if (dragged) {
+                            raw += d
+                            val target = Offset(
+                                clampRubber(raw.x, margin, maxX, screenW),
+                                clampRubber(raw.y, margin, maxY, screenH),
+                            )
+                            scope.launch { offset.snapTo(target) }
+                            change.consume()
+                        }
+                        tracker.addPosition(change.uptimeMillis, raw + change.position)
+                    }
+                    pressed = false
+                    if (!dragged) {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        model.menuOpen = !model.menuOpen
+                        return@awaitEachGesture
+                    }
+                    val v = tracker.calculateVelocity()
+                    val projected = offset.value + Offset(project(v.x), project(v.y))
+                    val target = anchors.minBy { (it - projected).getDistanceSquared() }
+                    scope.launch {
+                        if (model.reducedMotion) {
+                            offset.animateTo(target, tween(200))
+                        } else {
+                            // Бросок нёс инерцию, поэтому лёгкий отскок уместен.
+                            offset.animateTo(target, appleSpring(0.8f, 0.35f), initialVelocity = Offset(v.x, v.y))
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(AppIcons.More, contentDescription = "Меню", tint = Color.White)
+    }
+}
+
+// ---------- Меню ----------
+
+/** Меню раскрывается из плавающей кнопки и сворачивается в неё же. */
+@Composable
+private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, screenW: Float, screenH: Float, onClose: () -> Unit) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(model.menuOpen) {
+        val target = if (model.menuOpen) 1f else 0f
+        if (model.reducedMotion) progress.animateTo(target, tween(150)) else progress.animateTo(target, appleSpring(1f, 0.3f))
+    }
+    if (progress.value <= 0.001f) return
+    val menuW = with(density) { 280.dp.toPx() }
+    val gap = with(density) { 12.dp.toPx() }
+    val onRight = button.x > screenW / 2
+    val x = if (onRight) button.x - menuW - gap else button.x + buttonSize + gap
+    val y = (button.y - with(density) { 24.dp.toPx() }).coerceIn(gap, (screenH - with(density) { 260.dp.toPx() }).coerceAtLeast(gap))
+    val originY = ((button.y + buttonSize / 2 - y) / with(density) { 240.dp.toPx() }).coerceIn(0f, 1f)
+    // Касание мимо меню закрывает его и не уходит на ноутбук.
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { model.menuOpen = false } })
+    Column(
+        Modifier
+            .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+            .width(280.dp)
+            .graphicsLayer {
+                alpha = progress.value
+                val s = 0.85f + 0.15f * progress.value
+                scaleX = s
+                scaleY = s
+                transformOrigin = TransformOrigin(if (onRight) 1f else 0f, originY)
+            }
+            .shadow(24.dp, RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .background(Glass)
+            .border(1.dp, GlassEdge, RoundedCornerShape(22.dp))
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Управление", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Segmented(listOf("Касание", "Тачпад"), if (model.mode == Mode.Touch) 0 else 1, model.reducedMotion) {
+            model.mode = if (it == 0) Mode.Touch else Mode.Trackpad
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        Text(
+            if (model.mode == Mode.Touch) {
+                "Касание - щелчок, удержание - правый щелчок, ведение - перетаскивание, два пальца - прокрутка."
+            } else {
+                "Палец ведёт указатель, касание - щелчок, касание двумя пальцами - правый щелчок, два пальца - прокрутка."
+            },
+            color = Color(0xFFAEAEB2),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (model.phase == Phase.Streaming) {
+            Text(
+                String.format("%.0f кадр/с · декодирование %.0f мс", model.fps, model.decodeMs),
+                color = Color(0xFF8E8E93),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0x26FF453A))
+                .pointerInput(Unit) {
+                    detectTapGestures(onPress = { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }) { onClose() }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("Отключить", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun Segmented(options: List<String>, selected: Int, reduced: Boolean, onSelect: (Int) -> Unit) {
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().height(36.dp).clip(RoundedCornerShape(10.dp)).background(Color(0x33FFFFFF)),
+    ) {
+        val w = maxWidth / options.size
+        val x by animateDpAsState(w * selected, if (reduced) tween(120) else appleSpring(1f, 0.3f), label = "segment")
+        Box(Modifier.offset(x = x).width(w).fillMaxHeight().padding(2.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF636366)))
+        Row(Modifier.fillMaxSize()) {
+            options.forEachIndexed { i, label ->
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().pointerInput(i) { detectTapGestures { onSelect(i) } },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+    }
+}
