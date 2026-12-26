@@ -1,0 +1,10 @@
+[package]
+name = "window-share"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+gstreamer = "0.25.4"
+libc = "0.2.192"
+zbus = "5"
