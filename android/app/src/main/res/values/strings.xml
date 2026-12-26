@@ -2,9 +2,9 @@
 <resources>
     <string name="app_name">Window Share</string>
     <string name="laptop">Ноутбук</string>
-    <string name="online">в сети</string>
+    <string name="online">готов к подключению</string>
     <string name="offline">не в сети</string>
     <string name="connect">Подключиться</string>
     <string name="settings">Настройки</string>
-    <string name="not_paired">Телефон ещё не привязан. Откройте приложение на ноутбуке и отсканируйте QR-код.</string>
+    <string name="not_paired">Нажмите «Подключиться»: телефон покажет свой адрес. Впишите его в приложении на ноутбуке и нажмите там «Показать экран».</string>
 </resources>

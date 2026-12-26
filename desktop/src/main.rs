@@ -1,9 +1,10 @@
 //! window_share: приложение на ноутбуке.
 //!
-//! Пока здесь только проверка захвата экрана (П1 на Rust): Mutter → PipeWire →
-//! кадр в видеопамяти (DMA-BUF) → перевод цвета и сжатие H.264 на видеокарте.
+//! Без аргументов запускается приложение: значок в верхней панели и окно.
+//! Подкоманды - прототипы и замеры (capture-test, p2-serve, p2b-serve).
 
 mod capture;
+mod gui;
 mod mutter;
 mod p2;
 mod p2b;
@@ -14,6 +15,11 @@ use anyhow::{Context, Result};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        // Без аргументов: приложение со значком в панели и окном.
+        None => {
+            gui::run();
+            Ok(())
+        }
         Some("capture-test") => {
             let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5.0);
             capture::run_test(seconds)
@@ -35,6 +41,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!("Использование:");
+            eprintln!("  window-share                    приложение со значком в панели и окном");
             eprintln!("  window-share capture-test [секунды]");
             eprintln!("  window-share p2-serve [порт 8790] [битрейт, кбит/с, 12000]");
             eprintln!("  window-share p2b-serve АДРЕС_ТЕЛЕФОНА[:8791] [битрейт, кбит/с, 12000]");

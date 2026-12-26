@@ -36,10 +36,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             AppTheme {
-                HomeScreen(laptopOnline = false, onConnect = {}, onSettings = {})
+                HomeScreen(laptopOnline = true, onConnect = ::openViewer, onSettings = {})
             }
         }
     }
+}
+
+/** Экран показа пока есть только в отладочной сборке (прототип П2б). */
+private fun ComponentActivity.openViewer() {
+    val intent = android.content.Intent().setClassName(packageName, "$packageName.p2b.P2bActivity")
+    runCatching { startActivity(intent) }
 }
 
 @Composable

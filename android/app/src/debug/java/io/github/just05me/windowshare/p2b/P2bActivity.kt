@@ -132,7 +132,7 @@ class P2bActivity : Activity(), SurfaceHolder.Callback {
         window.insetsController?.hide(WindowInsets.Type.systemBars())
         surfaceView.setOnTouchListener { _, e -> onTouch(e); true }
         fitSurface()
-        show("жду ноутбук на UDP-порту $port, ключ ${if (token.isEmpty()) "не задан" else "задан"}")
+        show("Адрес телефона: ${wifiAddress()}\nВпишите его в приложении на ноутбуке и нажмите «Показать экран».")
         thread(name = "ws-receive") { receiveLoop(port) }
         thread(name = "ws-output") { outputLoop() }
         thread(name = "ws-timer") { timerLoop() }
@@ -447,4 +447,13 @@ class P2bActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun show(text: String) = main.post { overlay.text = text }
+
+    /** IPv4-адрес телефона в домашней сети. */
+    private fun wifiAddress(): String = runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<java.net.Inet4Address>()
+            .firstOrNull { it.isSiteLocalAddress }?.hostAddress
+    }.getOrNull() ?: "не найден (подключите телефон к Wi-Fi)"
 }

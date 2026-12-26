@@ -175,3 +175,13 @@ impl<'a> RemoteDesktop<'a> {
         Ok(())
     }
 }
+
+impl RemoteDesktop<'_> {
+    /// Сдвигает указатель на пиксель и обратно. На неподвижном экране Mutter не присылает
+    /// кадров, а движение курсора (он нарисован в картинке) даёт свежий кадр.
+    pub fn nudge(&self) -> Result<()> {
+        self.rd.call_method("NotifyPointerMotionRelative", &(1.0f64, 0.0f64))?;
+        self.rd.call_method("NotifyPointerMotionRelative", &(-1.0f64, 0.0f64))?;
+        Ok(())
+    }
+}
