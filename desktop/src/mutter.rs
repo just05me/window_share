@@ -116,7 +116,8 @@ pub const BTN_MIDDLE: i32 = 0x112;
 /// Окна-разрешения нет, как и у `ScreenCast`.
 pub struct RemoteDesktop<'a> {
     rd: Proxy<'a>,
-    stream: OwnedObjectPath,
+    /// Поток захвата: нужен для указателя по координатам. Без него - только клавиатура.
+    stream: Option<OwnedObjectPath>,
 }
 
 impl<'a> RemoteDesktop<'a> {
@@ -136,15 +137,40 @@ impl<'a> RemoteDesktop<'a> {
             sess.call("RecordMonitor", &(connector, record))?
         };
         let _ = conn;
-        Ok(Self { rd, stream })
+        Ok(Self { rd, stream: Some(stream) })
+    }
+
+    /// Сеанс только для клавиатуры, без захвата экрана (проверки ввода).
+    pub fn input_only(conn: &'a Connection) -> Result<Self> {
+        let manager = Proxy::new(conn, RD_NAME, RD_PATH, RD_NAME)?;
+        let rd_session: OwnedObjectPath = manager.call("CreateSession", &())?;
+        let rd = Proxy::new(conn, RD_NAME, rd_session, RD_SESSION)?;
+        Ok(Self { rd, stream: None })
+    }
+
+    pub fn start_input(&self) -> Result<()> {
+        self.rd.call_method("Start", &())?;
+        self.warm_up();
+        Ok(())
+    }
+
+    /// Первое нажатие в новом сеансе Mutter часто теряет (проверено 2026-12-26 в отдельном
+    /// сеансе: первая буква или Ctrl из Ctrl+A пропадали). Поэтому сначала нажимаем
+    /// и отпускаем Shift: само по себе это ничего не делает.
+    fn warm_up(&self) {
+        let _ = self.keysym(0xffe1, true);
+        let _ = self.keysym(0xffe1, false);
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
     /// Запускает захват и ввод, возвращает номер узла PipeWire.
     pub fn start(&self) -> Result<u32> {
-        let stream = Proxy::new(self.rd.connection(), SC_NAME, self.stream.as_str(), SC_STREAM)?;
+        let path = self.stream.as_ref().context("сеанс без захвата экрана")?;
+        let stream = Proxy::new(self.rd.connection(), SC_NAME, path.as_str(), SC_STREAM)?;
         let mut added = stream.receive_signal("PipeWireStreamAdded")?;
         self.rd.call_method("Start", &())?;
         let msg = added.next().context("Mutter не прислал поток PipeWire")?;
+        self.warm_up();
         Ok(msg.body().deserialize()?)
     }
 
@@ -155,7 +181,8 @@ impl<'a> RemoteDesktop<'a> {
 
     /// Указатель в точку (x, y) в пикселях монитора. Без ожидания ответа: движений много.
     pub fn pointer_to(&self, x: f64, y: f64) -> Result<()> {
-        self.rd.call_noreply("NotifyPointerMotionAbsolute", &(self.stream.as_str(), x, y))?;
+        let path = self.stream.as_ref().context("сеанс без захвата экрана")?;
+        self.rd.call_noreply("NotifyPointerMotionAbsolute", &(path.as_str(), x, y))?;
         Ok(())
     }
 
@@ -170,8 +197,15 @@ impl<'a> RemoteDesktop<'a> {
         Ok(())
     }
 
+    /// Клавиша по keysym: Mutter ищет её только в текущей раскладке.
     pub fn keysym(&self, keysym: u32, pressed: bool) -> Result<()> {
         self.rd.call_method("NotifyKeyboardKeysym", &(keysym, pressed))?;
+        Ok(())
+    }
+
+    /// Клавиша по коду evdev (KEY_C = 46): знак зависит от текущей раскладки.
+    pub fn keycode(&self, keycode: u32, pressed: bool) -> Result<()> {
+        self.rd.call_method("NotifyKeyboardKeycode", &(keycode, pressed))?;
         Ok(())
     }
 }

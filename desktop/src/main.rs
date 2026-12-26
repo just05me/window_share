@@ -6,6 +6,7 @@
 mod capture;
 mod discovery;
 mod gui;
+mod keyboard;
 mod mutter;
 mod p2;
 mod p2b;
@@ -25,6 +26,7 @@ fn main() -> Result<()> {
             let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5.0);
             capture::run_test(seconds)
         }
+        Some("type-test") => keyboard::type_test(&args[2..].join(" ")),
         Some("discover") => discovery::print_for(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8.0)),
         Some("p2-serve") => {
             let port = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8790);

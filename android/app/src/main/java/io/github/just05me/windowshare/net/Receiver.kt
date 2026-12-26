@@ -70,9 +70,15 @@ class Receiver(private val listener: Listener) {
     // Пакеты из потока интерфейса: Android запрещает сеть в главном потоке, поэтому их шлёт отдельный поток.
     private val outbox = LinkedBlockingQueue<ByteArray>()
 
-    // Надёжный ввод: номер → (пакет, время последней отправки).
+    // Надёжный ввод: номер → (пакет, время последней отправки). Номера свои в каждом сеансе,
+    // ноутбук выполняет их строго по порядку. У движений номер 0: их не подтверждают.
     private val pendingInput = ConcurrentHashMap<Int, Pair<ByteArray, Long>>()
-    @Volatile private var inputSeq = 1
+    private var inputSeq = 1
+
+    // Где сейчас указатель (0..1): уходит вместе с кнопкой, чтобы щелчок попал куда надо,
+    // даже если движение потерялось. NaN - неизвестно.
+    @Volatile private var pointerX = Float.NaN
+    @Volatile private var pointerY = Float.NaN
 
     fun start() {
         if (running) return
@@ -102,10 +108,14 @@ class Receiver(private val listener: Listener) {
     // ---------- Ввод ----------
 
     /** Указатель в точку экрана ноутбука (0..1). Без подтверждения: следующее движение заменит потерянное. */
-    fun move(x: Float, y: Float) = input(Wire.IN_MOVE, x, y, 0, reliable = false)
+    fun move(x: Float, y: Float) {
+        pointerX = x
+        pointerY = y
+        input(Wire.IN_MOVE, x, y, 0, reliable = false)
+    }
 
     fun button(code: Int, down: Boolean) =
-        input(if (down) Wire.IN_BUTTON_DOWN else Wire.IN_BUTTON_UP, 0f, 0f, code, reliable = true)
+        input(if (down) Wire.IN_BUTTON_DOWN else Wire.IN_BUTTON_UP, pointerX, pointerY, code, reliable = true)
 
     fun click(code: Int) {
         button(code, true)
@@ -115,10 +125,26 @@ class Receiver(private val listener: Listener) {
     /** Прокрутка колёсиком, в шагах: y > 0 - вниз, x > 0 - вправо. */
     fun scroll(dx: Int, dy: Int) = input(Wire.IN_SCROLL, dx.toFloat(), dy.toFloat(), 0, reliable = true)
 
+    /** Клавиша ноутбука по keysym X11: нажата или отпущена. */
+    fun key(keysym: Int, down: Boolean) =
+        input(if (down) Wire.IN_KEY_DOWN else Wire.IN_KEY_UP, Float.NaN, Float.NaN, keysym, reliable = true)
+
+    /** Нажать и отпустить клавишу, держа модификаторы (Ctrl, Alt, Super). */
+    fun tap(keysym: Int, modifiers: Collection<Int> = emptyList()) {
+        modifiers.forEach { key(it, true) }
+        key(keysym, true)
+        key(keysym, false)
+        modifiers.reversed().forEach { key(it, false) }
+    }
+
+    /** Знак текста (код Unicode): раскладку ноутбук выбирает сам. */
+    fun text(codePoint: Int) = input(Wire.IN_TEXT, Float.NaN, Float.NaN, codePoint, reliable = true)
+
+    @Synchronized
     private fun input(kind: Int, x: Float, y: Float, code: Int, reliable: Boolean) {
         if (session == 0) return
         val b = Wire.header(Wire.T_INPUT, session)
-        val seq = inputSeq++
+        val seq = if (reliable) inputSeq++ else 0
         b.put(kind.toByte())
         b.putInt(seq)
         b.putFloat(x)
@@ -185,6 +211,7 @@ class Receiver(private val listener: Listener) {
                 Wire.T_VIDEO, Wire.T_PARITY -> onVideo(kind, flags, bb, packet.length)
                 Wire.T_INPUT_ACK -> pendingInput.remove(bb.getInt(Wire.HEADER))
                 Wire.T_BYE -> endSession("показ остановлен на ноутбуке")
+                Wire.T_ALIVE -> if (packet.length >= Wire.HEADER + 4) onAlive(bb.getInt(Wire.HEADER))
             }
         }
     }
@@ -199,10 +226,30 @@ class Receiver(private val listener: Listener) {
         lastDelivered = -1
         waitingKeyframe = true
         firstFrameShown = false
-        pendingInput.clear()
+        synchronized(this) {
+            pendingInput.clear()
+            inputSeq = 1
+        }
+        pointerX = Float.NaN
+        pointerY = Float.NaN
         Log.i(TAG, "сеанс ${Integer.toHexString(sess)}: ${videoW}x$videoH, кодек ${if (codecId == 2) "H.265" else "H.264"}")
         listener.onSession(videoW, videoH)
         needDecoder = true
+    }
+
+    /**
+     * Ноутбук на связи, экран у него стоит (кадров нет). Если последний отправленный кадр
+     * так и не собрался, картинка устарела: просим ключевой кадр.
+     */
+    private fun onAlive(lastSent: Int) {
+        if (lastSent <= lastDelivered) return
+        waitingKeyframe = true
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastKeyRequest > 200) {
+            sendHeader(Wire.T_KEYFRAME)
+            keyRequests++
+            lastKeyRequest = now
+        }
     }
 
     private fun endSession(reason: String) {
@@ -344,11 +391,15 @@ class Receiver(private val listener: Listener) {
                     it.putInt((d * 10).toInt()); it.putInt(0)
                 }
             }
-            for ((seq, entry) in pendingInput) {
-                if (now - entry.second >= 50) {
-                    sendBytes(entry.first)
-                    pendingInput[seq] = entry.first to now
-                }
+            // Неподтверждённое - повторить, старое первым: ноутбук ждёт его, чтобы выполнить следующее.
+            // Не больше 24 пакетов за раз, чтобы при плохой сети не забить её повторами.
+            var resent = 0
+            for (seq in pendingInput.keys.sorted()) {
+                val entry = pendingInput[seq] ?: continue
+                if (now - entry.second < 60) continue
+                sendBytes(entry.first)
+                pendingInput[seq] = entry.first to now
+                if (++resent >= 24) break
             }
             if (now - lastStats >= 1000) {
                 val fps = (rendered - renderedAtStats) * 1000.0 / maxOf(1L, now - lastStats)

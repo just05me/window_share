@@ -22,6 +22,8 @@ Rust, GStreamer, GTK 4 и libadwaita, zbus.
 
 Сеанс начинает ноутбук, потому что на нём включён ufw и входящие подключения закрыты. Поиск по mDNS через ufw работает.
 
+Ввод с телефона выполняет отдельный поток (`src/p2b.rs`) строго по порядку. Текст печатается в любой из раскладок GNOME: ноутбук сам переключает раскладку под знак (`src/keyboard.rs`, подробности в [prototypes/p3_input/README.md](../prototypes/p3_input/README.md)).
+
 Настройки (кнопка с шестерёнкой): H.265, наибольший битрейт, запуск при входе в систему. Там же журнал. Настройки хранятся в `~/.config/window_share/config`.
 
 ## Команды для проверок
@@ -30,6 +32,7 @@ Rust, GStreamer, GTK 4 и libadwaita, zbus.
 |---|---|
 | `window-share` | окно приложения |
 | `window-share discover [секунд]` | печатает телефоны, найденные в сети |
+| `window-share type-test ТЕКСТ` | печатает текст, как с телефона, только в проверочном сеансе (`prototypes/p3_input/session.sh run ...`) |
 | `window-share p2b-serve <адрес телефона> [кбит/с]` | один сеанс со статистикой в терминале (П2б); `WS_NO_MEASURE=1` - без окна замера |
 | `window-share capture-test [секунд]` | проверка захвата экрана (П1) |
 | `window-share p2-serve` | видео по WebRTC (прототип П2) |

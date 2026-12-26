@@ -13,11 +13,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector2D
-import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -31,15 +32,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -53,15 +58,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -83,9 +91,12 @@ import io.github.just05me.windowshare.ui.Glass
 import io.github.just05me.windowshare.ui.GlassEdge
 import io.github.just05me.windowshare.ui.appleSpring
 import io.github.just05me.windowshare.ui.clampRubber
+import io.github.just05me.windowshare.ui.pressable
 import io.github.just05me.windowshare.ui.project
 import io.github.just05me.windowshare.ui.reducedMotion
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class Phase { Waiting, Connecting, Streaming }
@@ -106,6 +117,57 @@ class ViewerModel {
     // Курсор в режиме тачпада, доля ширины и высоты экрана ноутбука.
     var cursorX = 0.5f
     var cursorY = 0.5f
+
+    /** Клавиатура телефона открыта. */
+    var keyboardOpen by mutableStateOf(false)
+
+    /** Ctrl, Alt, Super, выбранные на панели: действуют на следующую клавишу. */
+    var armed by mutableStateOf(emptySet<Int>())
+
+    /** Подсказка к жесту («Обзор», «Переключение окон»), гаснет сама. */
+    var hud by mutableStateOf<String?>(null)
+    var hudSerial by mutableIntStateOf(0)
+
+    fun showHud(text: String) {
+        hud = text
+        hudSerial++
+    }
+}
+
+/** Клавиши и сочетания ноутбука. Модификаторы с панели держатся до следующей клавиши. */
+class RemoteKeys(private val receiver: Receiver, private val model: ViewerModel) : KeySink {
+    var input: RemoteInputView? = null
+
+    override fun text(codePoint: Int) = receiver.text(codePoint)
+
+    override fun key(keysym: Int) {
+        val modifiers = model.armed
+        receiver.tap(keysym, modifiers)
+        if (modifiers.isNotEmpty()) model.armed = emptySet()
+    }
+
+    override fun hasModifiers() = model.armed.isNotEmpty()
+
+    override fun combo(keysym: Int, modifiers: List<Int>) = receiver.tap(keysym, (modifiers + model.armed).distinct())
+
+    /** Клавиша с панели: курсор на ноутбуке сдвинулся, клавиатура забывает сочиняемое слово. */
+    fun press(keysym: Int) {
+        key(keysym)
+        input?.forget()
+    }
+
+    fun toggle(modifier: Int) {
+        model.armed = if (modifier in model.armed) model.armed - modifier else model.armed + modifier
+    }
+
+    /** Предыдущее окно: Alt+Tab. */
+    fun previousWindow() = receiver.tap(Keysym.TAB, listOf(Keysym.ALT))
+
+    /** Обзор окон GNOME: Super. */
+    fun overview() = receiver.tap(Keysym.SUPER)
+
+    /** Соседний рабочий стол: Super+Page Down или Super+Page Up. */
+    fun workspace(next: Boolean) = receiver.tap(if (next) Keysym.PAGE_DOWN else Keysym.PAGE_UP, listOf(Keysym.SUPER))
 }
 
 /**
@@ -177,14 +239,35 @@ class ViewerActivity : ComponentActivity(), Receiver.Listener {
 private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> Unit) {
     val view = LocalView.current
     val density = LocalDensity.current
-    BackHandler { if (model.menuOpen) model.menuOpen = false else onClose() }
+    val keys = remember { RemoteKeys(receiver, model) }
+    val imeBottom = WindowInsets.ime.getBottom(density).toFloat()
+    val keyboardShown = imeBottom > 0f
+    LaunchedEffect(keyboardShown) {
+        model.keyboardOpen = keyboardShown
+        if (!keyboardShown) model.armed = emptySet()
+    }
+    val toggleKeyboard: () -> Unit = { if (model.keyboardOpen) keys.input?.hide() else keys.input?.show() }
+    BackHandler {
+        when {
+            model.menuOpen -> model.menuOpen = false
+            model.keyboardOpen -> keys.input?.hide()
+            else -> onClose()
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val screenW = constraints.maxWidth.toFloat()
         val screenH = constraints.maxHeight.toFloat()
+        val barH = with(density) { 52.dp.toPx() }
+        // С клавиатурой картинка ужимается в место над клавиатурой и панелью: виден весь экран ноутбука.
+        val availH = if (keyboardShown) (screenH - imeBottom - barH).coerceAtLeast(screenH * 0.25f) else screenH
         val aspect = model.videoW.toFloat() / model.videoH
-        val videoW = if (screenW / screenH > aspect) screenH * aspect else screenW
+        val videoW = if (screenW / availH > aspect) availH * aspect else screenW
         val videoH = videoW / aspect
-        Box(Modifier.align(Alignment.Center).size(with(density) { videoW.toDp() }, with(density) { videoH.toDp() })) {
+        Box(
+            Modifier
+                .align(if (keyboardShown) Alignment.TopCenter else Alignment.Center)
+                .size(with(density) { videoW.toDp() }, with(density) { videoH.toDp() }),
+        ) {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
@@ -197,15 +280,25 @@ private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> 
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            Box(Modifier.fillMaxSize().pointerInput(model.mode) { remoteGestures(model, receiver, view) })
+            Box(Modifier.fillMaxSize().pointerInput(model.mode) { remoteGestures(model, receiver, keys, view, toggleKeyboard) })
         }
+        // Невидимое поле ввода: через него работает клавиатура телефона.
+        AndroidView(
+            factory = { ctx -> RemoteInputView(ctx, keys).also { keys.input = it } },
+            modifier = Modifier.size(1.dp).alpha(0f),
+        )
 
         val buttonSize = with(density) { 56.dp.toPx() }
         val margin = with(density) { 16.dp.toPx() }
         val button = remember { Animatable(Offset(screenW - buttonSize - margin, (screenH - buttonSize) / 2), Offset.VectorConverter) }
         StatusChip(model, Modifier.align(Alignment.TopCenter).padding(top = 16.dp))
-        FloatingControl(model, button, screenW, screenH, buttonSize, margin)
-        ControlMenu(model, button.value, buttonSize, screenW, screenH, onClose)
+        GestureHud(model, Modifier.align(Alignment.TopCenter).padding(top = 16.dp))
+        if (keyboardShown) {
+            KeyBar(model, keys, onHide = { keys.input?.hide() }, Modifier.align(Alignment.BottomCenter).padding(bottom = with(density) { imeBottom.toDp() }))
+        } else {
+            FloatingControl(model, button, screenW, screenH, buttonSize, margin)
+        }
+        ControlMenu(model, keys, button.value, buttonSize, screenW, screenH, onKeyboard = toggleKeyboard, onClose = onClose)
     }
 }
 
@@ -216,12 +309,22 @@ private fun ViewerScreen(model: ViewerModel, receiver: Receiver, onClose: () -> 
  * ведение - перетаскивание с зажатой кнопкой.
  * «Тачпад»: палец ведёт указатель от текущего места. Касание - щелчок,
  * касание двумя пальцами - правый щелчок, удержание и ведение - перетаскивание.
- * В обоих режимах два пальца - прокрутка.
+ * В обоих режимах: два пальца - прокрутка; три пальца вбок - переключение окон
+ * (Alt держится, пока пальцы на экране, каждый шаг - Tab), три пальца вверх или вниз - обзор,
+ * касание тремя пальцами - клавиатура; четыре пальца вбок - рабочие столы.
  */
-private suspend fun PointerInputScope.remoteGestures(model: ViewerModel, r: Receiver, view: View) {
+private suspend fun PointerInputScope.remoteGestures(
+    model: ViewerModel,
+    r: Receiver,
+    keys: RemoteKeys,
+    view: View,
+    onToggleKeyboard: () -> Unit,
+) {
     val slop = viewConfiguration.touchSlop
     val longPressMs = 450L
     val stepPx = 32.dp.toPx()
+    val windowStepPx = 72.dp.toPx()
+    val swipePx = 56.dp.toPx()
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         val mode = model.mode
@@ -230,12 +333,19 @@ private suspend fun PointerInputScope.remoteGestures(model: ViewerModel, r: Rece
         val start = down.position
         val t0 = down.uptimeMillis
         var last = start
+        var lastCount = 1
         var maxPointers = 1
         var moved = false
         var holding = false
         var longPressed = false
         var scrollX = 0f
         var scrollY = 0f
+        // Три и четыре пальца: сдвиг с тех пор, как пальцев стало столько, и направление.
+        var multiX = 0f
+        var multiY = 0f
+        var axis = 0 // 0 - не выбрано, 1 - вбок, 2 - вверх или вниз
+        var altHeld = false
+        var windowSteps = 0
         // Отклик сразу при касании: в режиме «касание» указатель встаёт под палец.
         if (mode == Mode.Touch) r.move(start.x / w, start.y / h)
         var lastTime = t0
@@ -263,8 +373,41 @@ private suspend fun PointerInputScope.remoteGestures(model: ViewerModel, r: Rece
             if (pressed.isEmpty()) break
             maxPointers = maxOf(maxPointers, pressed.size)
             val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
-            val delta = centroid - last
-            if (pressed.size >= 2) {
+            // Палец добавили или убрали: центр прыгает, такой шаг не считаем.
+            val delta = if (pressed.size == lastCount) centroid - last else Offset.Zero
+            lastCount = pressed.size
+            last = centroid
+            if (maxPointers >= 3) {
+                moved = true
+                if (holding) {
+                    r.button(Wire.BUTTON_LEFT, false)
+                    holding = false
+                }
+                multiX += delta.x
+                multiY += delta.y
+                if (axis == 0 && (abs(multiX) > slop * 2 || abs(multiY) > slop * 2)) {
+                    axis = if (abs(multiX) >= abs(multiY)) 1 else 2
+                }
+                if (axis == 1 && maxPointers == 3) {
+                    if (!altHeld) {
+                        r.key(Keysym.ALT, true)
+                        altHeld = true
+                    }
+                    val steps = 1 + ((abs(multiX) - slop * 2) / windowStepPx).toInt().coerceAtLeast(0)
+                    val target = if (multiX >= 0) steps else -steps
+                    while (windowSteps != target) {
+                        if (target > windowSteps) {
+                            r.tap(Keysym.TAB)
+                            windowSteps++
+                        } else {
+                            r.tap(Keysym.TAB, listOf(Keysym.SHIFT))
+                            windowSteps--
+                        }
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                    model.showHud("Переключение окон")
+                }
+            } else if (pressed.size >= 2) {
                 moved = true
                 if (holding) {
                     r.button(Wire.BUTTON_LEFT, false)
@@ -297,19 +440,36 @@ private suspend fun PointerInputScope.remoteGestures(model: ViewerModel, r: Rece
                     r.move(model.cursorX, model.cursorY)
                 }
             }
-            last = centroid
             event.changes.forEach { it.consume() }
         }
-        if (holding) {
-            r.button(Wire.BUTTON_LEFT, false)
-        } else if (!moved && !longPressed) {
-            r.click(if (maxPointers >= 2) Wire.BUTTON_RIGHT else Wire.BUTTON_LEFT)
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        when {
+            // Пальцы подняли: окно, выбранное в переключателе GNOME, становится активным.
+            altHeld -> r.key(Keysym.ALT, false)
+            maxPointers >= 3 && axis == 2 && abs(multiY) > swipePx -> {
+                keys.overview()
+                model.showHud("Обзор")
+                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            }
+            maxPointers >= 4 && axis == 1 && abs(multiX) > swipePx -> {
+                // Как на тачпаде: пальцы влево - стол справа.
+                keys.workspace(next = multiX < 0)
+                model.showHud(if (multiX < 0) "Рабочий стол справа" else "Рабочий стол слева")
+                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            }
+            maxPointers == 3 && axis == 0 && lastTime - t0 < 350 -> {
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onToggleKeyboard()
+            }
+            holding -> r.button(Wire.BUTTON_LEFT, false)
+            !moved && !longPressed -> {
+                r.click(if (maxPointers >= 2) Wire.BUTTON_RIGHT else Wire.BUTTON_LEFT)
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            }
         }
     }
 }
 
-// ---------- Плашка состояния ----------
+// ---------- Плашки ----------
 
 @Composable
 private fun StatusChip(model: ViewerModel, modifier: Modifier) {
@@ -344,6 +504,40 @@ private fun StatusChip(model: ViewerModel, modifier: Modifier) {
         if (model.phase != Phase.Streaming) PulseDot(model.reducedMotion)
         Text(shown, color = Color.White, style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+/** Подсказка к жесту: появляется сверху, гаснет через секунду после последнего шага. */
+@Composable
+private fun GestureHud(model: ViewerModel, modifier: Modifier) {
+    val text = model.hud
+    var shown by remember { mutableStateOf("") }
+    if (text != null) shown = text
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(text != null) {
+        val target = if (text != null) 1f else 0f
+        if (model.reducedMotion) progress.animateTo(target, tween(120)) else progress.animateTo(target, appleSpring(1f, 0.3f))
+    }
+    LaunchedEffect(model.hudSerial) {
+        if (model.hud != null) {
+            delay(900)
+            model.hud = null
+        }
+    }
+    if (progress.value <= 0.01f) return
+    Text(
+        shown,
+        color = Color.White,
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = modifier
+            .graphicsLayer {
+                alpha = progress.value
+                translationY = (1f - progress.value) * -16.dp.toPx()
+            }
+            .clip(RoundedCornerShape(18.dp))
+            .background(Glass)
+            .border(1.dp, GlassEdge, RoundedCornerShape(18.dp))
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    )
 }
 
 @Composable
@@ -454,7 +648,16 @@ private fun FloatingControl(
 
 /** Меню раскрывается из плавающей кнопки и сворачивается в неё же. */
 @Composable
-private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, screenW: Float, screenH: Float, onClose: () -> Unit) {
+private fun ControlMenu(
+    model: ViewerModel,
+    keys: RemoteKeys,
+    button: Offset,
+    buttonSize: Float,
+    screenW: Float,
+    screenH: Float,
+    onKeyboard: () -> Unit,
+    onClose: () -> Unit,
+) {
     val view = LocalView.current
     val density = LocalDensity.current
     val progress = remember { Animatable(0f) }
@@ -463,18 +666,19 @@ private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, s
         if (model.reducedMotion) progress.animateTo(target, tween(150)) else progress.animateTo(target, appleSpring(1f, 0.3f))
     }
     if (progress.value <= 0.001f) return
-    val menuW = with(density) { 280.dp.toPx() }
+    val menuW = with(density) { 300.dp.toPx() }
+    val menuH = with(density) { 340.dp.toPx() }
     val gap = with(density) { 12.dp.toPx() }
     val onRight = button.x > screenW / 2
     val x = if (onRight) button.x - menuW - gap else button.x + buttonSize + gap
-    val y = (button.y - with(density) { 24.dp.toPx() }).coerceIn(gap, (screenH - with(density) { 260.dp.toPx() }).coerceAtLeast(gap))
-    val originY = ((button.y + buttonSize / 2 - y) / with(density) { 240.dp.toPx() }).coerceIn(0f, 1f)
+    val y = (button.y - with(density) { 24.dp.toPx() }).coerceIn(gap, (screenH - menuH).coerceAtLeast(gap))
+    val originY = ((button.y + buttonSize / 2 - y) / menuH).coerceIn(0f, 1f)
     // Касание мимо меню закрывает его и не уходит на ноутбук.
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { model.menuOpen = false } })
     Column(
         Modifier
             .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-            .width(280.dp)
+            .width(300.dp)
             .graphicsLayer {
                 alpha = progress.value
                 val s = 0.85f + 0.15f * progress.value
@@ -491,16 +695,30 @@ private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, s
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Управление", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MenuTile(AppIcons.Keyboard, "Клавиатура") {
+                model.menuOpen = false
+                onKeyboard()
+            }
+            MenuTile(AppIcons.Windows, "Окна") {
+                model.menuOpen = false
+                keys.previousWindow()
+            }
+            MenuTile(AppIcons.Overview, "Обзор") {
+                model.menuOpen = false
+                keys.overview()
+            }
+        }
         Segmented(listOf("Касание", "Тачпад"), if (model.mode == Mode.Touch) 0 else 1, model.reducedMotion) {
             model.mode = if (it == 0) Mode.Touch else Mode.Trackpad
             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
         Text(
-            if (model.mode == Mode.Touch) {
-                "Касание - щелчок, удержание - правый щелчок, ведение - перетаскивание, два пальца - прокрутка."
+            (if (model.mode == Mode.Touch) {
+                "Касание - щелчок, удержание - правый щелчок, ведение - перетаскивание."
             } else {
-                "Палец ведёт указатель, касание - щелчок, касание двумя пальцами - правый щелчок, два пальца - прокрутка."
-            },
+                "Палец ведёт указатель, касание - щелчок, касание двумя пальцами - правый щелчок."
+            }) + " Два пальца - прокрутка. Три пальца: вбок - окна, вверх - обзор, касание - клавиатура.",
             color = Color(0xFFAEAEB2),
             style = MaterialTheme.typography.bodySmall,
         )
@@ -511,7 +729,6 @@ private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, s
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        Spacer(Modifier.height(2.dp))
         Box(
             Modifier
                 .fillMaxWidth()
@@ -525,6 +742,24 @@ private fun ControlMenu(model: ViewerModel, button: Offset, buttonSize: Float, s
         ) {
             Text("Отключить", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
         }
+    }
+}
+
+/** Плитка действия, как в пункте управления. */
+@Composable
+private fun RowScope.MenuTile(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .weight(1f)
+            .pressable(onClick = onClick)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x33FFFFFF))
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+        Text(label, color = Color.White, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -545,6 +780,77 @@ private fun Segmented(options: List<String>, selected: Int, reduced: Boolean, on
                     Text(label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
                 }
             }
+        }
+    }
+}
+
+// ---------- Панель клавиш над клавиатурой ----------
+
+/** Клавиш, которых нет на клавиатуре телефона: Esc, Tab, модификаторы, стрелки. */
+@Composable
+private fun KeyBar(model: ViewerModel, keys: RemoteKeys, onHide: () -> Unit, modifier: Modifier) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .background(Glass)
+            .padding(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KeyCap("Esc") { keys.press(Keysym.ESCAPE) }
+        KeyCap("Tab") { keys.press(Keysym.TAB) }
+        KeyCap("Ctrl", selected = Keysym.CONTROL in model.armed) { keys.toggle(Keysym.CONTROL) }
+        KeyCap("Alt", selected = Keysym.ALT in model.armed) { keys.toggle(Keysym.ALT) }
+        KeyCap("Super", selected = Keysym.SUPER in model.armed) { keys.toggle(Keysym.SUPER) }
+        Spacer(Modifier.weight(1f))
+        KeyCap("←") { keys.press(Keysym.LEFT) }
+        KeyCap("↑") { keys.press(Keysym.UP) }
+        KeyCap("↓") { keys.press(Keysym.DOWN) }
+        KeyCap("→") { keys.press(Keysym.RIGHT) }
+        KeyCap(icon = AppIcons.KeyboardHide) { onHide() }
+    }
+}
+
+/** Клавиша панели: срабатывает сразу при касании, как настоящая. */
+@Composable
+private fun KeyCap(label: String = "", icon: ImageVector? = null, selected: Boolean = false, onPress: () -> Unit) {
+    val view = LocalView.current
+    val action by rememberUpdatedState(onPress)
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (pressed) 0.92f else 1f, appleSpring(1f, 0.2f), label = "key")
+    Box(
+        Modifier
+            .height(40.dp)
+            .widthIn(min = 46.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(RoundedCornerShape(9.dp))
+            .background(
+                when {
+                    selected -> MaterialTheme.colorScheme.primary
+                    pressed -> Color(0x55FFFFFF)
+                    else -> Color(0x33FFFFFF)
+                },
+            )
+            .pointerInput(Unit) {
+                detectTapGestures(onPress = {
+                    pressed = true
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    action()
+                    tryAwaitRelease()
+                    pressed = false
+                })
+            }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = "Скрыть клавиатуру", tint = Color.White, modifier = Modifier.size(22.dp))
+        } else {
+            Text(label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

@@ -6,9 +6,10 @@
 //! входящие подключения закрыты, а ответы на исходящие пакеты он пропускает.
 //! Видео: Mutter → PipeWire (DMA-BUF) → vapostproc → vah264enc или vah265enc →
 //! appsink → пакеты до 1200 байт с чётностью → UDP. Без буферов и без ожидания:
-//! кадр уходит в сеть сразу, как сжат. Ввод с телефона идёт в Mutter RemoteDesktop.
+//! кадр уходит в сеть сразу, как сжат. Ввод с телефона идёт в Mutter RemoteDesktop
+//! (текст и клавиши - через `keyboard.rs`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -23,6 +24,7 @@ use gstreamer_app as gst_app;
 use zbus::blocking::Connection;
 
 use crate::capture::mark_upstream_live;
+use crate::keyboard::Keyboard;
 use crate::mutter::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorMode, RemoteDesktop};
 use crate::proto::{self, Input};
 
@@ -80,6 +82,9 @@ struct Counters {
     frames: AtomicU64,
     bytes: AtomicU64,
     packets: AtomicU64,
+    /// Номер последнего отправленного кадра и когда он ушёл (мс от начала сеанса).
+    last_frame: AtomicU32,
+    last_frame_ms: AtomicU64,
 }
 
 /// Окно замера отклика: меняет цвет середины экрана по команде с телефона.
@@ -208,6 +213,8 @@ fn stream(
         .map_err(|_| anyhow::anyhow!("не appsink"))?;
 
     let counters = Arc::new(Counters::default());
+    // Одни часы для потока кадров и для приёма: по ним считается тишина без кадров.
+    let started = Instant::now();
     let flip_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let flip_ms: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     {
@@ -216,7 +223,6 @@ fn stream(
         let flip_at = flip_at.clone();
         let flip_ms = flip_ms.clone();
         let frame_id = AtomicU32::new(0);
-        let started = Instant::now();
         let fec = opts.fec;
         let sizes = Mutex::new(VecDeque::<usize>::new());
         let debug_flip = std::env::var_os("WS_DEBUG_FLIP").is_some();
@@ -235,6 +241,8 @@ fn stream(
                         }
                     }
                     counters.frames.fetch_add(1, Ordering::Relaxed);
+                    counters.last_frame.store(id, Ordering::Relaxed);
+                    counters.last_frame_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                     counters.bytes.fetch_add(map.size() as u64, Ordering::Relaxed);
                     // Замер: кадр со сменой цвета середины экрана заметно больше обычных.
                     let size = map.size();
@@ -271,99 +279,190 @@ fn stream(
     let mut buf = [0u8; 2048];
     let mut last_seen = Instant::now();
     let mut last_report = Instant::now();
+    let mut last_alive = Instant::now();
     let mut stats = Stats::default();
-    let mut seen_input: VecDeque<u32> = VecDeque::new();
-    let mut seen_set: HashSet<u32> = HashSet::new();
-    let reason = loop {
-        if stop.load(Ordering::Relaxed) {
-            break "отключено на ноутбуке".to_string();
-        }
-        if last_seen.elapsed() > Duration::from_secs(5) {
-            break "телефон пропал больше чем на 5 с".to_string();
-        }
-        if last_report.elapsed() >= Duration::from_secs(1) {
-            let secs = last_report.elapsed().as_secs_f64();
-            stats.fps = counters.frames.swap(0, Ordering::Relaxed) as f64 / secs;
-            stats.mbps = counters.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / secs / 1e6;
-            stats.packets_per_s = counters.packets.swap(0, Ordering::Relaxed) as f64 / secs;
-            let mut flips = flip_ms.lock().unwrap().clone();
-            flips.sort_by(f64::total_cmp);
-            stats.flip_ms = flips.get(flips.len() / 2).copied();
-            on_event(Event::Stats(stats.clone()));
-            last_report = Instant::now();
-        }
-        let Ok(n) = socket.recv(&mut buf) else { continue };
-        let Some((kind, _, s, body)) = proto::parse(&buf[..n]) else { continue };
-        if s != session {
-            continue;
-        }
-        last_seen = Instant::now();
-        match kind {
-            proto::T_PROBE if body.len() >= 4 => {
-                let mut pong = proto::header(proto::T_PONG, 0, session);
-                pong.extend_from_slice(&body[..4]);
-                let _ = socket.send(&pong);
-                if let Some(w) = window.as_mut() {
-                    *flip_at.lock().unwrap() = Some(Instant::now());
-                    w.flip();
-                }
+    let mut ordered = Ordered::default();
+    // Ввод выполняет отдельный поток: смена раскладки ждёт GNOME до полсекунды,
+    // а приём пакетов и запросы ключевых кадров ждать не должны.
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<Input>();
+    let rd_ref = &rd;
+    let reason = std::thread::scope(|scope| {
+        scope.spawn(move || run_input(rd_ref, width, height, input_rx));
+        let reason = loop {
+            if stop.load(Ordering::Relaxed) {
+                break "отключено на ноутбуке".to_string();
             }
-            proto::T_KEYFRAME => {
-                let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
-                sink.send_event(event);
-                // Ключевой кадр родится только с новым кадром экрана.
-                let _ = rd.nudge();
+            if last_seen.elapsed() > Duration::from_secs(5) {
+                break "телефон пропал больше чем на 5 с".to_string();
             }
-            proto::T_FEEDBACK if body.len() >= 28 => {
-                let v = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
-                stats.phone_frames = v(0);
-                stats.phone_recovered = v(3);
-                stats.phone_dropped = v(4);
-                stats.phone_decode_ms = v(5) as f64 / 10.0;
+            // Экран неподвижен, кадров нет: даём телефону знать, что ноутбук на связи.
+            let since_frame = (started.elapsed().as_millis() as u64).saturating_sub(counters.last_frame_ms.load(Ordering::Relaxed));
+            if since_frame >= 300 && last_alive.elapsed() >= Duration::from_millis(300) {
+                let mut alive = proto::header(proto::T_ALIVE, 0, session);
+                alive.extend_from_slice(&counters.last_frame.load(Ordering::Relaxed).to_le_bytes());
+                let _ = socket.send(&alive);
+                last_alive = Instant::now();
             }
-            proto::T_INPUT => {
-                let Some(input) = Input::parse(body) else { continue };
-                if input.kind == proto::IN_MOVE {
-                    stats.moves += 1;
-                    let _ = rd.pointer_to(input.x as f64 * width as f64, input.y as f64 * height as f64);
-                    continue;
-                }
-                // Надёжный ввод: подтверждаем всегда, выполняем один раз (телефон повторяет без подтверждения).
-                let mut ack = proto::header(proto::T_INPUT_ACK, 0, session);
-                ack.extend_from_slice(&input.seq.to_le_bytes());
-                let _ = socket.send(&ack);
-                if !seen_set.insert(input.seq) {
-                    continue;
-                }
-                seen_input.push_back(input.seq);
-                if seen_input.len() > 256
-                    && let Some(old) = seen_input.pop_front()
-                {
-                    seen_set.remove(&old);
-                }
-                stats.presses += 1;
-                let button = match input.code {
-                    2 => BTN_RIGHT,
-                    3 => BTN_MIDDLE,
-                    _ => BTN_LEFT,
-                };
-                let _ = match input.kind {
-                    proto::IN_BUTTON_DOWN => rd.button(button, true),
-                    proto::IN_BUTTON_UP => rd.button(button, false),
-                    proto::IN_SCROLL => rd.scroll(0, input.y as i32).and_then(|_| rd.scroll(1, input.x as i32)),
-                    proto::IN_KEY_DOWN => rd.keysym(input.code, true),
-                    proto::IN_KEY_UP => rd.keysym(input.code, false),
-                    _ => Ok(()),
-                };
+            if last_report.elapsed() >= Duration::from_secs(1) {
+                let secs = last_report.elapsed().as_secs_f64();
+                stats.fps = counters.frames.swap(0, Ordering::Relaxed) as f64 / secs;
+                stats.mbps = counters.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / secs / 1e6;
+                stats.packets_per_s = counters.packets.swap(0, Ordering::Relaxed) as f64 / secs;
+                let mut flips = flip_ms.lock().unwrap().clone();
+                flips.sort_by(f64::total_cmp);
+                stats.flip_ms = flips.get(flips.len() / 2).copied();
+                on_event(Event::Stats(stats.clone()));
+                last_report = Instant::now();
             }
-            proto::T_BYE => break "телефон закончил сеанс".to_string(),
-            _ => {}
-        }
-    };
+            let Ok(n) = socket.recv(&mut buf) else { continue };
+            let Some((kind, _, s, body)) = proto::parse(&buf[..n]) else { continue };
+            if s != session {
+                continue;
+            }
+            last_seen = Instant::now();
+            match kind {
+                proto::T_PROBE if body.len() >= 4 => {
+                    let mut pong = proto::header(proto::T_PONG, 0, session);
+                    pong.extend_from_slice(&body[..4]);
+                    let _ = socket.send(&pong);
+                    if let Some(w) = window.as_mut() {
+                        *flip_at.lock().unwrap() = Some(Instant::now());
+                        w.flip();
+                    }
+                }
+                proto::T_KEYFRAME => {
+                    let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
+                    sink.send_event(event);
+                    // Ключевой кадр родится только с новым кадром экрана.
+                    let _ = rd.nudge();
+                }
+                proto::T_FEEDBACK if body.len() >= 28 => {
+                    let v = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+                    stats.phone_frames = v(0);
+                    stats.phone_recovered = v(3);
+                    stats.phone_dropped = v(4);
+                    stats.phone_decode_ms = v(5) as f64 / 10.0;
+                }
+                proto::T_INPUT => {
+                    let Some(input) = Input::parse(body) else { continue };
+                    if input.kind == proto::IN_MOVE {
+                        stats.moves += 1;
+                        let _ = input_tx.send(input);
+                        continue;
+                    }
+                    // Надёжный ввод: подтверждаем всегда, выполняем один раз и по порядку.
+                    let mut ack = proto::header(proto::T_INPUT_ACK, 0, session);
+                    ack.extend_from_slice(&input.seq.to_le_bytes());
+                    let _ = socket.send(&ack);
+                    for ready in ordered.push(input) {
+                        stats.presses += 1;
+                        let _ = input_tx.send(ready);
+                    }
+                }
+                proto::T_BYE => break "телефон закончил сеанс".to_string(),
+                _ => {}
+            }
+        };
+        // Поток ввода доделывает очередь, отпускает зажатые клавиши и заканчивается.
+        drop(input_tx);
+        reason
+    });
     pipeline.set_state(gst::State::Null)?;
     let _ = rd.stop();
     on_event(Event::Stopped(reason));
     Ok(())
+}
+
+/// Надёжный ввод выполняется строго по порядку номеров, как в TCP: телефон повторяет
+/// неподтверждённое, а пакеты UDP приходят и не по порядку (Alt отпущен раньше, чем нажат Tab).
+#[derive(Default)]
+struct Ordered {
+    next: u32,
+    waiting: BTreeMap<u32, Input>,
+}
+
+impl Ordered {
+    fn push(&mut self, input: Input) -> Vec<Input> {
+        if self.next == 0 {
+            self.next = 1;
+        }
+        if input.seq < self.next {
+            return Vec::new(); // повтор уже выполненного
+        }
+        self.waiting.entry(input.seq).or_insert(input);
+        // Пропуск так и не заполнился (например, телефон начал счёт заново): не ждём вечно.
+        if self.waiting.len() > 64
+            && let Some(&first) = self.waiting.keys().next()
+        {
+            self.next = first;
+        }
+        let mut ready = Vec::new();
+        while let Some(i) = self.waiting.remove(&self.next) {
+            ready.push(i);
+            self.next += 1;
+        }
+        ready
+    }
+}
+
+/// Поток ввода: движения, кнопки, прокрутка, клавиши и текст по очереди.
+fn run_input(rd: &RemoteDesktop, width: i32, height: i32, rx: std::sync::mpsc::Receiver<Input>) {
+    let mut keyboard = Keyboard::new();
+    let (w, h) = (width as f64, height as f64);
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        batch.extend(rx.try_iter());
+        for (i, input) in batch.iter().enumerate() {
+            // Из подряд идущих движений важно только последнее.
+            if input.kind == proto::IN_MOVE && batch.get(i + 1).is_some_and(|n| n.kind == proto::IN_MOVE) {
+                continue;
+            }
+            if let Err(e) = execute(rd, &mut keyboard, w, h, input) {
+                eprintln!("ввод не выполнен: {e:#}");
+            }
+        }
+    }
+    keyboard.release_all(rd);
+}
+
+/// Место указателя в кнопке (0..1), если телефон его передал.
+fn position(input: &Input) -> Option<(f64, f64)> {
+    let (x, y) = (input.x, input.y);
+    let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    (inside && !(x == 0.0 && y == 0.0)).then_some((x as f64, y as f64))
+}
+
+fn execute(rd: &RemoteDesktop, keyboard: &mut Keyboard, w: f64, h: f64, input: &Input) -> Result<()> {
+    match input.kind {
+        proto::IN_MOVE => rd.pointer_to(input.x as f64 * w, input.y as f64 * h),
+        proto::IN_BUTTON_DOWN | proto::IN_BUTTON_UP => {
+            if let Some((x, y)) = position(input) {
+                rd.pointer_to(x * w, y * h)?;
+            }
+            let button = match input.code {
+                2 => BTN_RIGHT,
+                3 => BTN_MIDDLE,
+                _ => BTN_LEFT,
+            };
+            rd.button(button, input.kind == proto::IN_BUTTON_DOWN)
+        }
+        proto::IN_SCROLL => {
+            if input.y as i32 != 0 {
+                rd.scroll(0, input.y as i32)?;
+            }
+            if input.x as i32 != 0 {
+                rd.scroll(1, input.x as i32)?;
+            }
+            Ok(())
+        }
+        proto::IN_KEY_DOWN => keyboard.key(rd, input.code, true),
+        proto::IN_KEY_UP => keyboard.key(rd, input.code, false),
+        proto::IN_TEXT => match char::from_u32(input.code) {
+            Some(ch) => keyboard.type_char(rd, ch),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// Команда `window-share p2b-serve`: один сеанс с печатью в терминал (для замеров).
@@ -407,4 +506,35 @@ pub fn serve(phone: SocketAddr, bitrate_kbps: u32) -> Result<()> {
         }
     };
     run(&opts, &stop, &printer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(seq: u32) -> Input {
+        Input { kind: proto::IN_KEY_DOWN, seq, x: f32::NAN, y: f32::NAN, code: seq }
+    }
+
+    #[test]
+    fn ordered_runs_in_sequence() {
+        let mut o = Ordered::default();
+        // Пришли не по порядку и с повтором: выполняется 1, 2, 3, 4 ровно по разу.
+        let mut done = Vec::new();
+        for seq in [2, 1, 1, 4, 3, 2] {
+            done.extend(o.push(key(seq)).into_iter().map(|i| i.seq));
+        }
+        assert_eq!(done, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn ordered_skips_a_gap_that_never_fills() {
+        let mut o = Ordered::default();
+        let mut done = Vec::new();
+        for seq in 2..=70 {
+            done.extend(o.push(key(seq)).into_iter().map(|i| i.seq));
+        }
+        assert_eq!(done.first(), Some(&2));
+        assert_eq!(done.len(), 69);
+    }
 }

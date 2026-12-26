@@ -22,6 +22,7 @@ object Wire {
     const val T_PARITY = 0x11
     const val T_FEEDBACK = 0x20
     const val T_KEYFRAME = 0x21
+    const val T_ALIVE = 0x22
     const val T_PROBE = 0x30
     const val T_PONG = 0x31
     const val T_INPUT = 0x40
@@ -34,6 +35,9 @@ object Wire {
     const val IN_BUTTON_DOWN = 2
     const val IN_BUTTON_UP = 3
     const val IN_SCROLL = 4
+    const val IN_KEY_DOWN = 5
+    const val IN_KEY_UP = 6
+    const val IN_TEXT = 7
 
     const val BUTTON_LEFT = 1
     const val BUTTON_RIGHT = 2
